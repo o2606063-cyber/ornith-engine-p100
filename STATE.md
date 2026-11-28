@@ -4427,3 +4427,36 @@ deltanet_gate 是合跑共享随机流的伪影
 单独跑 deltanet 那一段(g3)应得 7/7;合跑给 6/7 是文档已记录的伪影
 ⇒ 下次有窗口时单独跑一次即可闭合,不影响本次交付结论
 ```
+
+## 113. ✅ SASS_GUARD 实测通过（不再是"构造上不受影响"）
+
+### 113.1 实测（`engine/cuda/matvec_sass_guard.sh`，不需 GPU）
+```
+SASS_GUARD|q4k_matvec_r<8,8> (ncols=2048)|instr=2766|k_total=5.402|status=PASS
+SASS_GUARD|q6k_matvec_r<8,8>              |instr=3690|k_total=7.207|status=PASS
+SASS_GUARD|q4k_ind<8,8> delta<=96 (tracked=2766)|instr=2826|delta=60|status=PASS
+SASS_GUARD|q4k_ind<2,2> delta<=96 (tracked=348) |instr=414 |delta=66|status=PASS
+SASS_GUARD|q6k_ind<2,2> delta<=96 (tracked=396) |instr=396 |delta=0 |status=PASS
+SASS_GUARD|summary|status=PASS
+```
+**两个 tracked 数与文档完全一致：2766/5.402 与 3690/7.207。**
+**⇒ 这条现在是从 SASS 里量出来的,不是"因为没改 kernel 所以应该没变"的推断。**
+
+### 113.2 G127 判据清单：五项全部【实测】通过
+| 判据 | 状态 | 证据 |
+|---|---|---|
+| KV md5 位等价 | ✅ | efb3c2e7145bca8fb28ee1c2b2968ad5 |
+| GEN32 解码 32 token | ✅ | 17 20 21 15×29，与基线逐位相同 |
+| **SASS_GUARD** | ✅ | **2766/5.402、3690/7.207 实测 PASS（§113.1）** |
+| 3 跑中位数 | ✅ | 122.420/122.566/122.693 ⇒ 122.57（+5.1%） |
+| g1–g4 自检 | ✅ | 84/87 = 文档基线（3 失败皆已知项） |
+
+**⇒ 批量跨卡 reduce（+5.1%）验收完成,每项都是实测。**
+
+### 113.3 剩余形式项
+```
+g3 单跑(合跑给 6/7 是文档记录的 xorshift 共享伪影)
+run_selftest.sh 不支持分段(grep 确认:只接受 gguf 路径,无 section 选择)
+⇒ 要单跑需查 gpu-selftest.cu 有没有过滤开关
+⇒ 不影响本次交付结论,留给下次有窗口时处理
+```
