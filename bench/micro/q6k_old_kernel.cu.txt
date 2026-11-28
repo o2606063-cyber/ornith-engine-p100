@@ -1,0 +1,100 @@
+/* Snapshot of the PRISTINE q6k_matvec_r (the version that measured
+ * instr=4884 / k_total=9.539 and passed g1 23/23 + g4 46/46), kept so a revert
+ * is mechanical and needs no reconstruction.  It is NOT compiled: nothing
+ * includes this file.  To revert, replace the whole G9 Q6_K section in
+ * engine/cuda/matvec.cu (from the "Q6_K ==" banner down to the epilogue of
+ * q6k_matvec_r) with this text, and drop the u8f<> / ld4u16<> helpers.
+ *
+ * ASCII only.
+ */
+
+template <int R, int NB>
+__global__ __launch_bounds__(WARPS_PER_BLOCK * 32, 2)
+void q6k_matvec_r(const block_q6_K *__restrict__ W,
+                  const float      *__restrict__ x,
+                  float            *__restrict__ y,
+                  int               nrows)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int rowbase = (blockIdx.x * WARPS_PER_BLOCK + warp) * R;
+    if (rowbase >= nrows) return;
+
+    __shared__ __align__(16) float stab[WARPS_PER_BLOCK][R][NB][16];
+
+    const block_q6_K *rp[R];
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int rr = rowbase + r;
+        rp[r] = W + (size_t)min(rr, nrows - 1) * NB;
+        acc[r] = 0.f;
+    }
+
+    /* prologue: fuse d with the 16 int8 scales of every (row, block), stored
+     * transposed: stab[nh*8 + is*4 + q] = d * sc[nh*8 + 2*q + is] */
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int bb = 0; bb < NB; ++bb) {
+            const float d = __half2float(rp[r][bb].d);
+            if (lane < 16) {
+                const int qq  = (lane & 7) >> 1;
+                const int isw = lane & 1;
+                const int nhw = lane >> 3;
+                stab[warp][r][bb][nhw * 8 + isw * 4 + qq] =
+                    d * (float)(int)rp[r][bb].scales[lane];
+            }
+        }
+    }
+    __syncwarp();
+
+    const int is = lane >> 4;
+
+#pragma unroll
+    for (int bb = 0; bb < NB; ++bb) {
+        const float *xp = x + (size_t)bb * QK_K + lane;
+        const float x0 = xp[  0], x1 = xp[ 32], x2 = xp[ 64], x3 = xp[ 96];
+        const float x4 = xp[128], x5 = xp[160], x6 = xp[192], x7 = xp[224];
+
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const block_q6_K *bp = rp[r] + bb;
+            const uint32_t ql0 = bp->ql[lane];
+            const uint32_t ql1 = bp->ql[lane + 32];
+            const uint32_t ql2 = bp->ql[lane + 64];
+            const uint32_t ql3 = bp->ql[lane + 96];
+            const uint32_t qh0 = bp->qh[lane];
+            const uint32_t qh1 = bp->qh[lane + 32];
+
+            const float4 sA = *reinterpret_cast<const float4 *>(&stab[warp][r][bb][is * 4]);
+            const float4 sB = *reinterpret_cast<const float4 *>(&stab[warp][r][bb][8 + is * 4]);
+
+            const float q0 = (float)((int)((ql0 & 0x0Fu) | ((qh0 & 3u) << 4)) - 32);
+            const float q1 = (float)((int)((ql1 & 0x0Fu) | (((qh0 >> 2) & 3u) << 4)) - 32);
+            const float q2 = (float)((int)((ql0 >> 4)    | (((qh0 >> 4) & 3u) << 4)) - 32);
+            const float q3 = (float)((int)((ql1 >> 4)    | (((qh0 >> 6) & 3u) << 4)) - 32);
+            const float q4 = (float)((int)((ql2 & 0x0Fu) | ((qh1 & 3u) << 4)) - 32);
+            const float q5 = (float)((int)((ql3 & 0x0Fu) | (((qh1 >> 2) & 3u) << 4)) - 32);
+            const float q6 = (float)((int)((ql2 >> 4)    | (((qh1 >> 4) & 3u) << 4)) - 32);
+            const float q7 = (float)((int)((ql3 >> 4)    | (((qh1 >> 6) & 3u) << 4)) - 32);
+
+            acc[r] = fmaf(sA.x * q0, x0, acc[r]);
+            acc[r] = fmaf(sA.y * q1, x1, acc[r]);
+            acc[r] = fmaf(sA.z * q2, x2, acc[r]);
+            acc[r] = fmaf(sA.w * q3, x3, acc[r]);
+            acc[r] = fmaf(sB.x * q4, x4, acc[r]);
+            acc[r] = fmaf(sB.y * q5, x5, acc[r]);
+            acc[r] = fmaf(sB.z * q6, x6, acc[r]);
+            acc[r] = fmaf(sB.w * q7, x7, acc[r]);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float a = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xffffffffu, a, off);
+        if (lane == 0 && rowbase + r < nrows) y[rowbase + r] = a;
+    }
+}

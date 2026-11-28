@@ -1,0 +1,45 @@
+{
+ "vendor": "llama.cpp",
+ "build": "0.4.1-dev (build 0, commit unknown)",
+ "ngl": 0,
+ "ctx": 4096,
+ "threads": 6,
+ "ts": "2026-11-27T00:00:30+0800",
+ "port": 8110,
+ "model": "/home/yu/models/ornith35b/ornith-q4.gguf",
+ "batch": 2048,
+ "ubatch": 512,
+ "prefill_path": "chunking",
+ "n_predict": 512,
+ "n_probs": 5,
+ "n_steps": 0,
+ "seed": 42,
+ "cases": {
+  "c2": {
+   "seconds": 723.52,
+   "n_gen": 512,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 4871.232,
+    "prompt_per_token_ms": 974.2464,
+    "prompt_per_second": 1.0264343804606308,
+    "predicted_n": 512,
+    "predicted_ms": 718558.753,
+    "predicted_per_token_ms": 1406.1815127201567,
+    "predicted_per_second": 0.711145745377901
+   },
+   "note": "code continuation",
+   "first_ids": [
+    198,
+    262,
+    413,
+    307,
+    2564,
+    220,
+    16,
+    25
+   ]
+  }
+ }
+}

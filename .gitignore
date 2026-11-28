@@ -1,0 +1,33 @@
+# 第三方源码副本（非本项目所有，不入库）
+_refsrc/
+
+# 工作区临时产物：私有树、二进制、dump
+tmp/
+_stale_backup/
+*.bin
+*.kv
+*.gguf
+*.o
+*.obj
+*.exe
+*.dll
+*.so
+*.a
+
+# Python / 编辑器
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+
+# 本地临时脚本与日志
+_*.sh
+_*.py
+_*.ps1
+*.log
+logs/
+
+# 系统
+Thumbs.db
+desktop.ini
+.DS_Store

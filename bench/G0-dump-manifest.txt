@@ -1,0 +1,249 @@
+# =========================================================================
+# WARNING -- G41 (2026-11-28).  READ THIS BEFORE TOUCHING THIS DUMP.
+#
+#   This dump is the ONLY authoritative G0 reference.  It is produced by the
+#   CPU fp32 oracle, never by a GPU run.
+#
+#   Generate  : engine/bin/ornith-run <gguf> --ids 760,6511,314,9338,369 \
+#                 --n-predict 0 --dump-all-tokens \
+#                 --dump-dir /home/yu/ornith-dumps/g0
+#               sanctioned + guarded: bash engine/tools/rebuild-g0.sh --force
+#   Verify    : bash engine/tools/verify-dump.sh          (MUST exit 0)
+#   Forbidden : any process overwriting it; rebuilding requires --force.
+#   Expected  : 204 files = 203 *.f32 + manifest.jsonl
+#               202 activation tags x 5 rows (40960 B each),
+#               logits 1 row (993280 B), total 9,286,428 B,
+#               max_identity_err = 0
+#
+#   It was destroyed three times by a writer that had ORNITH_DUMP_DIR set but
+#   no --dump-all-tokens, which leaves 1 row per tag (8192 B).  That makes g2
+#   fall from 9/11 to 1/11 and looks exactly like a code regression.
+#   The directory is chmod 0555, and verify-dump.sh is wired into
+#   engine/cuda/run_selftest.sh, so a polluted dump now reports DUMP_INVALID
+#   instead of FAIL.
+# =========================================================================
+# G0 dump manifest -- the reference activations every g2/g3/g4 gate is
+# compared against.  Produced ONLY by the CPU fp32 oracle (G30, 2026-11-27).
+#
+#   cd engine && ./bin/ornith-run /home/yu/models/ornith35b/ornith-q4.gguf \
+#        --ids 760,6511,314,9338,369 --n-predict 0 --dump-all-tokens \
+#        --dump-dir /home/yu/ornith-dumps/g0
+#
+# machine    : debian / 192.168.50.127, bin/ornith-run (CPU fp32, no GPU)
+# location   : /home/yu/ornith-dumps/g0   (persistent; NEVER /tmp)
+# rows/tag   : 5 (--dump-all-tokens; 1-row dumps silently break the g2 replay)
+# file_bytes : 40960 per activation *.f32  (5 x 2048 f32, one row per prompt
+#              position); logits.f32 = 993,280 B (248,320 vocab x 4 B)
+# manifest   : manifest.jsonl, 19,228 B, 203 lines
+#
+# files      : 204  = 203 *.f32 + manifest.jsonl
+# total_bytes: 9286428  (= 202 x 40960 + 993280 + 19228, du -sb agrees)
+# self-check : "max_identity_err=0.000e+00" at every dumped position
+# reproduce  : a second oracle run of the same prompt is byte-identical
+#              (md5sum -c passes against /tmp/dump-c1all)
+# verify     : cd /home/yu/ornith-dumps/g0 && md5sum -c <this list, md5 part>
+#
+6bca47705f6527bac62e629251852c66  embd.f32
+7d6a94d198a7d0712e84efda6bbbe0a9  final_norm.f32
+3c8bf467d4b752a85fc14d6d9a20ee5b  L00_attn.f32
+82967701cd8c19d78513e2953168f408  L00_h.f32
+289eef68116b8df43d59bd7996227301  L00_moe.f32
+f0abf954df1e7c67127de90187a1111b  L00_norm.f32
+59c234658ee72d2d0e2910d78cdc9599  L00_postnorm.f32
+434d7b94f12a6c72419b656d5c5a7b9c  L01_attn.f32
+99d7a1fd63f9bdbc84b4b7378a5b708a  L01_h.f32
+7675a2d0e22c4acaa6b30bd89ea00d1f  L01_moe.f32
+fe80d7d489e2cac6999e574dedee726a  L01_norm.f32
+3412eca13aa926d3e7cd5fe0810fbad9  L01_postnorm.f32
+444933fc5640d53c6d0d4588b380b31c  L02_attn.f32
+4a2959f8df6de9561cc9fdeb4ae4a832  L02_h.f32
+40e0b8defa7468b5cf9486169e460699  L02_moe.f32
+3b3d16da4db2d636136d2b1b8a321587  L02_norm.f32
+16f4351b2ed4ae291c001e56e6a69a5c  L02_postnorm.f32
+1a72178cca5d1417004e2e049b8176e8  L03_attn.f32
+cdd76a2551fd690a0ecc70f0f0bc9ca5  L03_h.f32
+98baf81da4868713d6381500b1f3bcff  L03_moe.f32
+a5f672eeed2fec64fb0ddf61f8d0dd8a  L03_norm.f32
+e21b77d8a6f1e3a95c4773e27f034e75  L03_postnorm.f32
+beb6786fa891d02294e8a926291d6d57  L04_attn.f32
+e310080f62c6de2e02adb6d8e0806af8  L04_h.f32
+50b439c6e44c49c1c17c476cad99a12f  L04_moe.f32
+e1b5af1f6425f70e707e568dc53fbc91  L04_norm.f32
+3c18e7540cf3aa7605477bff9f895bda  L04_postnorm.f32
+f8cc2941716231557b075e4dd63790c1  L05_attn.f32
+45381e34f293647d385ea949a62faacd  L05_h.f32
+140f2357d205bf1774327d0ec84750f3  L05_moe.f32
+927d20289f1bc30d3d5e1983b8a768de  L05_norm.f32
+3467a8dbc7dfc9770fde574597a2a2e3  L05_postnorm.f32
+3ddd4bc300bee4e89ac4230c81d5807f  L06_attn.f32
+fd666c464c6456236cd810f645c1d0f9  L06_h.f32
+bab0f3e218ebc2c1a464a4c7224b8406  L06_moe.f32
+f8038c73b76f957dcb8ebd1655138f58  L06_norm.f32
+e3e63d5ccd8da98a7e436c3325eaf517  L06_postnorm.f32
+a8aeaee418e4dd24f8fb51ef5948dd05  L07_attn.f32
+7c8d6647f52338e9741ce98eba4313a6  L07_h.f32
+fb98cbd22939c5a94daf102a08b8a982  L07_moe.f32
+f013563c0ed07a9cf4cd4cf9b49f7628  L07_norm.f32
+a3257f427050db5bab2a45d544be009e  L07_postnorm.f32
+05e37595c6891204360e38253fbdec9a  L08_attn.f32
+99ee1d465d6f220f962cd2e47c64af66  L08_h.f32
+c9fc448330097ba5f3fa540c9ba019c6  L08_moe.f32
+93af50ba34edd3d3dfaf263673112016  L08_norm.f32
+25ad73278f8297e0ab5fe1cffe12d678  L08_postnorm.f32
+01e8952ffb290f9167460ee165cd34d9  L09_attn.f32
+52469783a57fa966137e969b31d75354  L09_h.f32
+2e4367120162ee1e94b33df169b69990  L09_moe.f32
+baf6aadc8b9d6e90e6840fcf09c6ea7e  L09_norm.f32
+32cf63d9305e2f3b28ecd793127cfa78  L09_postnorm.f32
+8dd890b7881f1248f1b249cb87b8f068  L10_attn.f32
+da77117b88999c0a49b34a3d363da624  L10_h.f32
+792c4af56bddf8cf64aebfb040720ff6  L10_moe.f32
+43cad5fe2a7dc9e922bceee36bfae514  L10_norm.f32
+88b94fc52e7de1d53b17c92b2aefa985  L10_postnorm.f32
+28876f77147571aaa472a6c6cdd85ec8  L11_attn.f32
+e896042bedf17d8aa1b083b0b27a66a3  L11_h.f32
+2e4e1f847879af23f43af7f3ae450ddd  L11_moe.f32
+a9d5022d50491cf3599d30301abb2c81  L11_norm.f32
+885ed9046b741a7b19811c08057c8b6f  L11_postnorm.f32
+04e23b418bc8dda87c7d906167d4adb7  L12_attn.f32
+7f7b2b7934dafbbf56fc80b2ee136d86  L12_h.f32
+7b3ac13ba8aa8d42fbc12d1041080176  L12_moe.f32
+3d354f8ac9ba5e63114c626ea677db86  L12_norm.f32
+8f8cbd50d1967a454f4ba81b53743261  L12_postnorm.f32
+90c9ffb5ce4297ecaaec342ac7978196  L13_attn.f32
+dd99a679110d40ec5e2d7ea3fc833ca9  L13_h.f32
+d370b7a5900c343c4038a93033959b2b  L13_moe.f32
+6b212e93d4045471ed28b8ee920de7d5  L13_norm.f32
+fa9d1c532518c14335002c1bccd74127  L13_postnorm.f32
+21be1863b793170299dace11370a99fa  L14_attn.f32
+060305c887ee4e8f7a7e5e613e8de1d8  L14_h.f32
+51c6b3de914ad3fd61f020342a21fe9c  L14_moe.f32
+f6efc92817df62b12e01ce19cedabf7f  L14_norm.f32
+741e131c2f7febaf2c3a3f2322c2ca54  L14_postnorm.f32
+a856d8c30c6e5d526239cad390560849  L15_attn.f32
+44932a13d1fbd656d8ccdeef9a7832a1  L15_h.f32
+d36cbe5b8ee798865c0800b768b0864b  L15_moe.f32
+88276590b57eebff29213332f9476be1  L15_norm.f32
+5020bc8ab813f34eb1d0231eefe70b8f  L15_postnorm.f32
+01f250e461680dfe2c04af62961ec830  L16_attn.f32
+96245cfab52c6fdcea231fee7c982db7  L16_h.f32
+e32e8feecff3c16b6733778689c7f8c8  L16_moe.f32
+52bcd4996fbc79698faed7eaaffb1a35  L16_norm.f32
+5e6d250b5387dd0446db8766b1442356  L16_postnorm.f32
+771219e375e412fd6db16a9c4b0bb5d7  L17_attn.f32
+1f8f2c1a83d55ff8911e07cd33d38640  L17_h.f32
+b471b70900b42e7b48f784e48be33959  L17_moe.f32
+8e04afa8969b1d1171f0f27d95507131  L17_norm.f32
+37f326346b84e156b54908145f75638e  L17_postnorm.f32
+87123658ab31b43102c1e7a7f5bb76a5  L18_attn.f32
+7925f2200873205d8be06f76d35f3a2b  L18_h.f32
+3c994a38f3969108e522758f561b43f3  L18_moe.f32
+1bae1dc5428c91317ab9d4929c47289d  L18_norm.f32
+2cef8ced7d4eb834fbef69865eca21a0  L18_postnorm.f32
+3571e7c788906ea96ea53dd62a380577  L19_attn.f32
+ea8b779fe27358b1020bc68daa312cea  L19_h.f32
+9e1dfb129909a058cff415c8408c4f9f  L19_moe.f32
+78331ca601e6139ddc4a8a1e86604714  L19_norm.f32
+c47cdbcffc22975f296f6b844a65ef95  L19_postnorm.f32
+fb2160fa0b69d5cb263bffa408cf6666  L20_attn.f32
+d6c56c8e3dc8919249653dffb368ff8d  L20_h.f32
+0bbf1c8afe3414fde3afee5d34c30d6f  L20_moe.f32
+4ada8bc59c5d76ff9705de6a3bc85e8c  L20_norm.f32
+cf80044076a8f902a973bd7a60f15c34  L20_postnorm.f32
+cf5622fdb463f999b6c070b41a7e6d09  L21_attn.f32
+409dc798722fc378b16970842968d759  L21_h.f32
+cfe3b9a91f3270e31e3c70fd36405920  L21_moe.f32
+db68eb02cd5edfdc0566facb26656293  L21_norm.f32
+efdb0466a5b7086c3c819198a6e2168e  L21_postnorm.f32
+76dfc9ccd6f6f5e0689bab689256b542  L22_attn.f32
+f7ca31eb7b9292debe34819e451c82f6  L22_h.f32
+d58c526dd49290e8e079193b1db7aeca  L22_moe.f32
+a5ea18a08a0f25297aa1286718c571af  L22_norm.f32
+ee7a41d2bfedb81d189dc19a1efca058  L22_postnorm.f32
+da6c10879a65d19d39061faaa2940594  L23_attn.f32
+817c15c9f07fee94811dfcbb94733c00  L23_h.f32
+7b6a6392188aac1b6130e7ec975b2ad1  L23_moe.f32
+f6e1582d9e05446733f26b5ef9aa4c7a  L23_norm.f32
+c57601218c1106adf68fe35856143b5b  L23_postnorm.f32
+60f213233ccbe4a677b274e0c7edccc9  L24_attn.f32
+061e2190acda058b3f8f12aa2ae15673  L24_h.f32
+e408425159db0d1e1e7e9a9d8378027d  L24_moe.f32
+47c41c6a6e7f0bab48a251bec3959082  L24_norm.f32
+8c5031a4843f9e2c79e6293859653ad4  L24_postnorm.f32
+948e5543f7b39ff4cc3d296c796eb970  L25_attn.f32
+563537264da5cfe64a80eaedb97b4b8e  L25_h.f32
+2806c7914087b3c239669da73d46d8b3  L25_moe.f32
+785a2f273094b5c11b9cfd1a124a6d10  L25_norm.f32
+7fe158d0ec24fbe2e06ef78f29ff0c2b  L25_postnorm.f32
+97544d740410ce0a8c9f78f74d4a1481  L26_attn.f32
+6add42426fb15d64564e302fe15aa4f1  L26_h.f32
+6f6930c06ed2ce796aa59acfaaae7499  L26_moe.f32
+9f3b83829cc6c6ee8a95d772697b8f2f  L26_norm.f32
+ffc26399c28c460e7879c92059b3ea55  L26_postnorm.f32
+d1e4742af5022d17aa08d7ee50f66853  L27_attn.f32
+d69cc2523a8dd3be63040cbe55b1e185  L27_h.f32
+2ef9f9d04fa3ae62d417e766c3d90589  L27_moe.f32
+53e7fc9dcba7f32b7b0578d580153355  L27_norm.f32
+f87b7d047f07c78f9334facb3c3118b2  L27_postnorm.f32
+d0ff1a7b6c865ec834ae0c91f6eba25f  L28_attn.f32
+fa8eaed31a108a984c4afb8064d39c68  L28_h.f32
+8f9a38d588289fcf976473dc8455de39  L28_moe.f32
+e8d5c580646ee4bbece3328b843105e8  L28_norm.f32
+09171958ef1ed78d6215d5dabc183ec8  L28_postnorm.f32
+7299edd1f06edc4168a27889293b8754  L29_attn.f32
+c1bbf6250e9b4449aec79fa53fed05fd  L29_h.f32
+3f3ddae722f9df811f8e965f78572531  L29_moe.f32
+cfa481cbeda721bab6531a71204cb688  L29_norm.f32
+8d96c982b2e7a0a51f43417dfb1dcd48  L29_postnorm.f32
+3b8505992282c09a08c20d667fc831d5  L30_attn.f32
+c6a40638a8449c8d86576537dada0a1e  L30_h.f32
+62c8179ebaaa5e27e9692a5800490487  L30_moe.f32
+60bebd89400f90a68c7b2a46fd977279  L30_norm.f32
+a1bdf32b0cb983246bf6e4f3a34fdd8d  L30_postnorm.f32
+4ca9cd09df546735a7097daf31f0a90a  L31_attn.f32
+3e83dd6edb08437eae21975931c3b866  L31_h.f32
+0e8edb83844371fe53ab16a21431692b  L31_moe.f32
+441697424e8e69542b7dd1637dc533c5  L31_norm.f32
+ff0c11417862e099e79969291b9ed6c8  L31_postnorm.f32
+0b12d3f38626f37f67ae71d32b1e6681  L32_attn.f32
+56e5b92af99f1f343d984a2a3d5b807c  L32_h.f32
+e04184c0fa5188196e1b30d80d559a3a  L32_moe.f32
+f5a1c0e9c5b99fb71674aea409b18d68  L32_norm.f32
+a2bacb6063978d0241bc3a726db0d6a3  L32_postnorm.f32
+8f74f097c614f2658457be3301465817  L33_attn.f32
+ae39a356cb12cc97bc886ef7fcdff83a  L33_h.f32
+ab8ba4fb89ef685791785b33c16f7f34  L33_moe.f32
+32d6db7c484d72c9dbc17fdb6a7dcec6  L33_norm.f32
+3744d63744bbe89981cec5e00f8e38b6  L33_postnorm.f32
+7e852a767880cebdea34cbdadd822d22  L34_attn.f32
+318c5047595e2b57aba1d363a59337e3  L34_h.f32
+d90f6d5241a88330c6224bbcc18c4012  L34_moe.f32
+edf18a50e806d222d281ceaa66e14732  L34_norm.f32
+9f304606abdb16429affe28d1eb54352  L34_postnorm.f32
+b68ba05b250918e41e6faec3780d0d94  L35_attn.f32
+68357ead763fcb206b8d19603f79205b  L35_h.f32
+c32162405d4bc55d3b73613465278ffe  L35_moe.f32
+51c4e9aaa3a45a548741cde57e18d29c  L35_norm.f32
+d5ba00a34bef12c725c83a9626098e6e  L35_postnorm.f32
+36325abf590223771cbee80b6bff1c36  L36_attn.f32
+c1c49551437ece30fb26b61baf27b017  L36_h.f32
+dfaed314b3717615b619708a009db5ff  L36_moe.f32
+688764246aac1dc965b0fb2c133a9345  L36_norm.f32
+ddb1f926e5afa26883c21e4b7a79002a  L36_postnorm.f32
+ea0e82f3f567053ee70a84c8c89652c1  L37_attn.f32
+2dcfdd39d87299d338227281f93509cb  L37_h.f32
+ddde4486a79aa167dfbfda9680c0eed0  L37_moe.f32
+094105c585df43e6f0b91966aa99a6ac  L37_norm.f32
+056878051b80b7f4aa3fae1b18005e54  L37_postnorm.f32
+2c2fb190e79873de1e3a665f3db0d3ad  L38_attn.f32
+985c5772ade2c1bc5c53793522c08683  L38_h.f32
+dbda80dc99279112b147a68a5d639e82  L38_moe.f32
+1bb2a8133427c9b5f1bd3ed3a95a5470  L38_norm.f32
+09f1bcc00c1e970053aceb22371a0710  L38_postnorm.f32
+6e2e585408ef8be161062688ca7cf005  L39_attn.f32
+f85a922894062cdeb8508e583c14b00a  L39_h.f32
+f964d7f7161850f479bebf3b1256af27  L39_moe.f32
+adda49d41a0da86f975a878ca637247a  L39_norm.f32
+42def87c5fe023c8b8f779ad2486b8fd  L39_postnorm.f32
+27663ecbedde05ee26e4202007d4ab77  logits.f32
+fbedace49bfb71ffbfd0b8e1fdec5d78  manifest.jsonl

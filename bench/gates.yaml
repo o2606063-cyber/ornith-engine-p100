@@ -1,0 +1,123 @@
+# bench/gates.yaml —— 判据表（改这里，不要改 harness.py 里的阈值）
+#
+# 支持的语法只有三种（极简 YAML 子集，自己解析，不依赖 pyyaml）：
+#   1) key: value          标量；值两侧用单引号包住时，引号会被去掉，内容原样保留
+#   2) key:                下面缩进一层是映射
+#   3) - 检查式            列表项，只能是标量
+#
+# 检查式三种写法：
+#   eff_bw >= 300                数值比较，运算符只能是 >= <= > < == !=
+#   matched == total             两个抽取值相等（右边写成指标名即为跨指标比较）
+#   rel_diff(ppl, ppl_base) <= 0.0002   取两指标相对差 |a-b|/|b| 再比较
+#
+# 正则规则：
+#   - pattern 的**第一个捕获组必须是数字**（harness 只取这一个组）
+#   - 整条正则用单引号包住，反斜杠不要双写（JSON 才需要转义，这里不需要）
+#   - unit 只影响终端打印，不参与判定；不需要就留空 ''
+#   - checks 的顺序无关，第一个 check 决定终端那一行主指标显示什么
+#   - 注释必须独占一行（`#` 出现在行中不会当注释，会连同内容一起解析）
+#
+# 换测量口径时先跑一次 dry-run（见 README「首次自检」），确认抽到的数
+# 和人眼读到的数是同一个数，再上真机。否则就是本文档开头说的"口径漂移"。
+
+# ---------------------------------------------------------------------------
+# W0 · llama.cpp 基线取证
+# 这一项的主要作用是**归档数字**（tok/s + 起始温度 + 功耗 cap），不是卡人。
+# 下面的 floor 只是"跑错配置了"的保险丝：低于它说明跑的不是 2×P100 + 预期量化。
+# 正则按 llama-bench 的真实输出改，例：
+#   "| model | size | params | backend | ngl | test | t/s |"
+#   "| qwen3moe 35B Q5_K - Medium | 24.1 GiB | 34.66 B | CUDA | 99 | tg128 | 51.23 ± 0.31 |"
+# 若换 llama.cpp 版本后列顺序变了，这里必须跟着改，否则会静默抽不到数。
+w0_baseline_llamacpp:
+  metrics:
+    tg128:
+      pattern: 'tg128\s*\|\s*([0-9]+(?:\.[0-9]+)?)'
+      unit: tok/s
+    pp512:
+      pattern: 'pp512\s*\|\s*([0-9]+(?:\.[0-9]+)?)'
+      unit: tok/s
+  checks:
+    # 参考：2×P100 Q6_K 原版 llama.cpp 实测 tg128 17.5 tok/s、prefill 400–493 tok/s
+    - tg128 >= 15.0
+    - pp512 >= 300.0
+
+# ---------------------------------------------------------------------------
+# W1 · GEMV 微基准 —— 唯一硬闸门
+# 期望 stdout 里出现形如：  eff_bw=402.1 GB/s   或   effective bandwidth: 402.1 GB/s
+# 正则刻意放宽到能同时吃这两种写法；若你的 bench 打印 "Bandwidth (GB/s): 402"，
+# 改成 'Bandwidth\s*\(GB/s\)\s*:\s*([0-9.]+)'。
+w1_gemv:
+  metrics:
+    eff_bw:
+      pattern: '(?:eff(?:ective)?[_ ]?bw|bandwidth)[^\n]*?([0-9]+(?:\.[0-9]+)?)\s*GB/s'
+      unit: GB/s
+  checks:
+    - eff_bw >= 300
+
+# ---------------------------------------------------------------------------
+# W2 · 逐 token 对拍
+# 要求引擎 stdout 里同时打印（或用 grep 从对拍脚本输出里捞）：
+#   matched=512 total=512
+# 若输出是 "512/512 matched"，把两个 pattern 换成 '([0-9]+)\s*/\s*[0-9]+\s*matched'
+# 与 '[0-9]+\s*/\s*([0-9]+)\s*matched'。matched==total 是硬条件，不设容差。
+w2_parity:
+  metrics:
+    matched:
+      pattern: 'matched\s*[:=]?\s*([0-9]+)'
+      unit: tokens
+    total:
+      pattern: 'total\s*[:=]?\s*([0-9]+)'
+      unit: tokens
+  checks:
+    - matched == total
+    # 防止"两边都是 0"这种平凡通过
+    - matched >= 512
+
+# ---------------------------------------------------------------------------
+# W3 · 长上下文 perplexity 对比
+# 要求 stdout 里同时打印本引擎与基线的 ppl：
+#   ppl=5.1234 ppl_base=5.1230
+# 门：相对偏差 <= 0.0002（0.02%），分母取 ppl_base。
+# 注意 rel_diff 用的是绝对值，方向不重要；若基线 ppl 为 0 会判 FAIL(note=div_zero)。
+w3_ppl:
+  metrics:
+    ppl:
+      pattern: 'ppl\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)'
+      unit: ''
+    ppl_base:
+      pattern: 'ppl_base\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)'
+      unit: ''
+  checks:
+    - rel_diff(ppl, ppl_base) <= 0.0002
+
+# ---------------------------------------------------------------------------
+# W0 · split-mode 对跑（layer / row / tensor × 深度 0 / 16K / 128K）
+# 这一项**不是门槛工单**，它的门只是保险丝：低于它就说明跑错了配置
+# （没停 strata、落到 3050 上、或回退了显卡）。真正的裁决是 Router 比较九组数字。
+#
+# 标签格式已核对 llama-bench.cpp:2056-2064 —— 无深度时是裸 `tg128`，
+# 带深度时是 `tg128 @ d16384`，所以正则必须允许 `|` 之前有任意后缀。
+# 数值格式 `%.2f ± %.2f`（llama-bench.cpp:2068），只取第一个数。
+# ---------------------------------------------------------------------------
+w0_split_sweep:
+  metrics:
+    pp512:
+      pattern: 'pp512[^|\n]*\|\s*([0-9]+(?:\.[0-9]+)?)'
+      unit: tok/s
+    tg128:
+      pattern: 'tg128[^|\n]*\|\s*([0-9]+(?:\.[0-9]+)?)'
+      unit: tok/s
+  checks:
+    - tg128 >= 15.0
+    - pp512 >= 300.0
+
+# 128K 深度只测 decode（-p 0）：深度填充本身要几分钟，再叠一次 pp512 不值得。
+# 因此这里不能要求 pp512 存在，否则会因 metric_not_found 判 FAIL。
+w0_decode_only:
+  metrics:
+    tg128:
+      pattern: 'tg128[^|\n]*\|\s*([0-9]+(?:\.[0-9]+)?)'
+      unit: tok/s
+  checks:
+    - tg128 >= 15.0
+

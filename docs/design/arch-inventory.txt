@@ -1,0 +1,127 @@
+﻿# Ornith-1.5-35B / qwen35moe -- tensor inventory (VERIFIED, metadata only)
+# source: tools/arch_inventory.py against /home/yu/models/ornith35b/ornith-q4.gguf
+# generated 2026-11-26. DO NOT hand-edit derived numbers; re-run the tool instead.
+# arch=qwen35moe  tensors=753
+  qwen35moe.attention.head_count = 16
+  qwen35moe.attention.head_count_kv = 2
+  qwen35moe.attention.layer_norm_rms_epsilon = 9.999999974752427e-07
+  qwen35moe.block_count = 41
+  qwen35moe.context_length = 262144
+  qwen35moe.embedding_length = 2048
+  qwen35moe.expert_count = 256
+  qwen35moe.expert_feed_forward_length = 512
+  qwen35moe.expert_shared_feed_forward_length = 512
+  qwen35moe.expert_used_count = 8
+  qwen35moe.nextn_predict_layers = 1
+  qwen35moe.rope.dimension_count = 64
+  qwen35moe.rope.dimension_sections = [11, 11, 10, 0]
+  qwen35moe.rope.freq_base = 10000000.0
+  qwen35moe.ssm.conv_kernel = 4
+  qwen35moe.ssm.group_count = 16
+  qwen35moe.ssm.inner_size = 4096
+  qwen35moe.ssm.state_size = 128
+  qwen35moe.ssm.time_step_rank = 32
+
+## GLOBAL tensors (non blk.*)
+  output.weight                      dims=[2048, 248320]  Q6_K
+  output_norm.weight                 dims=[2048]  F32
+  token_embd.weight                  dims=[2048, 248320]  Q4_K
+
+## per-layer suffixes (dims=first seen; n=total count)
+  attn_norm.weight                   n=  41 dims=[2048] types=F32
+  ffn_down_exps.weight               n=  41 dims=[512, 2048, 256] types=Q4_K,Q6_K
+  ffn_down_shexp.weight              n=  41 dims=[512, 2048] types=Q4_K,Q6_K
+  ffn_gate_exps.weight               n=  41 dims=[2048, 512, 256] types=Q4_K
+  ffn_gate_inp.weight                n=  41 dims=[2048, 256] types=F32
+  ffn_gate_inp_shexp.weight          n=  41 dims=[2048] types=F32
+  ffn_gate_shexp.weight              n=  41 dims=[2048, 512] types=Q4_K
+  ffn_up_exps.weight                 n=  41 dims=[2048, 512, 256] types=Q4_K
+  ffn_up_shexp.weight                n=  41 dims=[2048, 512] types=Q4_K
+  post_attention_norm.weight         n=  41 dims=[2048] types=F32
+  attn_gate.weight                   n=  30 dims=[2048, 4096] types=Q4_K
+  attn_qkv.weight                    n=  30 dims=[2048, 8192] types=Q4_K,Q6_K
+  ssm_a                              n=  30 dims=[32] types=F32
+  ssm_alpha.weight                   n=  30 dims=[2048, 32] types=Q4_K
+  ssm_beta.weight                    n=  30 dims=[2048, 32] types=Q4_K
+  ssm_conv1d.weight                  n=  30 dims=[4, 8192] types=F32
+  ssm_dt.bias                        n=  30 dims=[32] types=F32
+  ssm_norm.weight                    n=  30 dims=[128] types=F32
+  ssm_out.weight                     n=  30 dims=[4096, 2048] types=Q4_K
+  attn_k.weight                      n=  11 dims=[2048, 512] types=Q4_K
+  attn_k_norm.weight                 n=  11 dims=[256] types=F32
+  attn_output.weight                 n=  11 dims=[4096, 2048] types=Q4_K
+  attn_q.weight                      n=  11 dims=[2048, 8192] types=Q4_K
+  attn_q_norm.weight                 n=  11 dims=[256] types=F32
+  attn_v.weight                      n=  11 dims=[2048, 512] types=Q4_K,Q6_K
+  nextn.eh_proj.weight               n=   1 dims=[4096, 2048] types=Q4_K
+  nextn.enorm.weight                 n=   1 dims=[2048] types=F32
+  nextn.hnorm.weight                 n=   1 dims=[2048] types=F32
+  nextn.shared_head_norm.weight      n=   1 dims=[2048] types=F32
+  output.weight                      n=   1 dims=[2048, 248320] types=Q6_K
+  output_norm.weight                 n=   1 dims=[2048] types=F32
+  token_embd.weight                  n=   1 dims=[2048, 248320] types=Q4_K
+
+## layer split: full-attn=11 layers [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 40]
+##             other=30 layers [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 25, 26, 28, 29, 30, 32, 33, 34, 36, 37, 38]
+## full-attn layer tensors: ['attn_k.weight', 'attn_k_norm.weight', 'attn_norm.weight', 'attn_output.weight', 'attn_q.weight', 'attn_q_norm.weight', 'attn_v.weight', 'ffn_down_exps.weight', 'ffn_down_shexp.weight', 'ffn_gate_exps.weight', 'ffn_gate_inp.weight', 'ffn_gate_inp_shexp.weight', 'ffn_gate_shexp.weight', 'ffn_up_exps.weight', 'ffn_up_shexp.weight', 'post_attention_norm.weight']
+## other layer tensors:     ['attn_gate.weight', 'attn_norm.weight', 'attn_qkv.weight', 'ffn_down_exps.weight', 'ffn_down_shexp.weight', 'ffn_gate_exps.weight', 'ffn_gate_inp.weight', 'ffn_gate_inp_shexp.weight', 'ffn_gate_shexp.weight', 'ffn_up_exps.weight', 'ffn_up_shexp.weight', 'post_attention_norm.weight', 'ssm_a', 'ssm_alpha.weight', 'ssm_beta.weight', 'ssm_conv1d.weight', 'ssm_dt.bias', 'ssm_norm.weight', 'ssm_out.weight']
+
+## distinct layer templates: 3
+  30 layers: 0 .. 38
+      attn_gate.weight
+      attn_norm.weight
+      attn_qkv.weight
+      ffn_down_exps.weight
+      ffn_down_shexp.weight
+      ffn_gate_exps.weight
+      ffn_gate_inp.weight
+      ffn_gate_inp_shexp.weight
+      ffn_gate_shexp.weight
+      ffn_up_exps.weight
+      ffn_up_shexp.weight
+      post_attention_norm.weight
+      ssm_a
+      ssm_alpha.weight
+      ssm_beta.weight
+      ssm_conv1d.weight
+      ssm_dt.bias
+      ssm_norm.weight
+      ssm_out.weight
+  10 layers: 3 .. 39
+      attn_k.weight
+      attn_k_norm.weight
+      attn_norm.weight
+      attn_output.weight
+      attn_q.weight
+      attn_q_norm.weight
+      attn_v.weight
+      ffn_down_exps.weight
+      ffn_down_shexp.weight
+      ffn_gate_exps.weight
+      ffn_gate_inp.weight
+      ffn_gate_inp_shexp.weight
+      ffn_gate_shexp.weight
+      ffn_up_exps.weight
+      ffn_up_shexp.weight
+      post_attention_norm.weight
+  1 layers: 40 .. 40
+      attn_k.weight
+      attn_k_norm.weight
+      attn_norm.weight
+      attn_output.weight
+      attn_q.weight
+      attn_q_norm.weight
+      attn_v.weight
+      ffn_down_exps.weight
+      ffn_down_shexp.weight
+      ffn_gate_exps.weight
+      ffn_gate_inp.weight
+      ffn_gate_inp_shexp.weight
+      ffn_gate_shexp.weight
+      ffn_up_exps.weight
+      ffn_up_shexp.weight
+      nextn.eh_proj.weight
+      nextn.enorm.weight
+      nextn.hnorm.weight
+      nextn.shared_head_norm.weight
+      post_attention_norm.weight

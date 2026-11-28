@@ -1,0 +1,146 @@
+{
+ "vendor": "llama.cpp",
+ "build": "0.4.1-dev (build 0, commit unknown)",
+ "ngl": 0,
+ "ctx": 2048,
+ "threads": 8,
+ "ts": "2026-11-26T22:37:09+0800",
+ "port": 8110,
+ "model": "/home/yu/models/ornith35b/ornith-q4.gguf",
+ "n_predict": 8,
+ "n_probs": 5,
+ "n_steps": 8,
+ "seed": 42,
+ "cases": {
+  "c1": {
+   "seconds": 10.03,
+   "n_gen": 8,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 5770.696,
+    "prompt_per_token_ms": 1154.1392,
+    "prompt_per_second": 0.8664466123323772,
+    "predicted_n": 8,
+    "predicted_ms": 4197.251,
+    "predicted_per_token_ms": 599.6072857142857,
+    "predicted_per_second": 1.6677582541525393
+   },
+   "note": "milestone prompt, greedy loops by design",
+   "first_ids": [
+    11751,
+    13,
+    11751,
+    369,
+    279,
+    7526,
+    3177,
+    303
+   ]
+  },
+  "c2": {
+   "seconds": 8.21,
+   "n_gen": 8,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 3199.39,
+    "prompt_per_token_ms": 639.8779999999999,
+    "prompt_per_second": 1.5627979083512793,
+    "predicted_n": 8,
+    "predicted_ms": 4695.446,
+    "predicted_per_token_ms": 670.778,
+    "predicted_per_second": 1.4908061981758496
+   },
+   "note": "code continuation",
+   "first_ids": [
+    198,
+    262,
+    413,
+    307,
+    2564,
+    220,
+    16,
+    25
+   ]
+  },
+  "c3": {
+   "seconds": 12.33,
+   "n_gen": 8,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 16,
+    "prompt_ms": 8885.177,
+    "prompt_per_token_ms": 555.3235625,
+    "prompt_per_second": 1.8007519715139046,
+    "predicted_n": 8,
+    "predicted_ms": 3218.116,
+    "predicted_per_token_ms": 459.73085714285713,
+    "predicted_per_second": 2.175185729787242
+   },
+   "note": "random seed=42, 16 tokens, pure forward test",
+   "first_ids": [
+    1450,
+    220,
+    17,
+    15,
+    16,
+    23,
+    220,
+    17
+   ]
+  },
+  "c4": {
+   "seconds": 19.1,
+   "n_gen": 8,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 128,
+    "prompt_ms": 14805.557,
+    "prompt_per_token_ms": 115.6684140625,
+    "prompt_per_second": 8.645402533656789,
+    "predicted_n": 8,
+    "predicted_ms": 3726.048,
+    "predicted_per_token_ms": 532.2925714285714,
+    "predicted_per_second": 1.8786660826698962
+   },
+   "note": "random seed=7, 128 tokens, state advance test",
+   "first_ids": [
+    82,
+    220,
+    16,
+    15,
+    15,
+    15,
+    15,
+    15
+   ]
+  },
+  "c5": {
+   "seconds": 10.64,
+   "n_gen": 8,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 6,
+    "prompt_ms": 5886.253,
+    "prompt_per_token_ms": 981.0421666666666,
+    "prompt_per_second": 1.0193241778768258,
+    "predicted_n": 8,
+    "predicted_ms": 4178.645,
+    "predicted_per_token_ms": 596.9492857142858,
+    "predicted_per_second": 1.6751841805178471
+   },
+   "note": "BOS + c1",
+   "first_ids": [
+    11751,
+    13,
+    271,
+    248068,
+    198,
+    760,
+    1156,
+    682
+   ]
+  }
+ }
+}

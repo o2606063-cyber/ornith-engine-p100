@@ -1,0 +1,71 @@
+﻿{
+ "vendor": "llama.cpp",
+ "build": "0.4.1-dev (build 0, commit unknown)",
+ "ngl": 0,
+ "ctx": 4096,
+ "threads": 8,
+ "ts": "2026-11-26T23:34:37+0800",
+ "port": 8110,
+ "model": "/home/yu/models/ornith35b/ornith-q4.gguf",
+ "batch": 2,
+ "ubatch": 1,
+ "prefill_path": "AR",
+ "n_predict": 512,
+ "n_probs": 5,
+ "n_steps": 0,
+ "seed": 42,
+ "cases": {
+  "c2": {
+   "seconds": 423.32,
+   "n_gen": 512,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 5,
+    "prompt_ms": 2528.602,
+    "prompt_per_token_ms": 505.7204,
+    "prompt_per_second": 1.9773772226708672,
+    "predicted_n": 512,
+    "predicted_ms": 420649.613,
+    "predicted_per_token_ms": 823.1890665362035,
+    "predicted_per_second": 1.2147877573347488
+   },
+   "note": "code continuation",
+   "first_ids": [
+    198,
+    262,
+    413,
+    307,
+    2564,
+    220,
+    16,
+    25
+   ]
+  },
+  "c3": {
+   "seconds": 654.07,
+   "n_gen": 512,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 16,
+    "prompt_ms": 16982.584,
+    "prompt_per_token_ms": 1061.4115,
+    "prompt_per_second": 0.9421416670160443,
+    "predicted_n": 512,
+    "predicted_ms": 636503.893,
+    "predicted_per_token_ms": 1245.6044872798436,
+    "predicted_per_second": 0.8028230551607953
+   },
+   "note": "random seed=42, 16 tokens, pure forward test",
+   "first_ids": [
+    1450,
+    220,
+    17,
+    15,
+    16,
+    23,
+    220,
+    17
+   ]
+  }
+ }
+}

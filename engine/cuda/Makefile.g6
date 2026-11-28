@@ -1,0 +1,136 @@
+# engine/cuda/Makefile.g6 -- G6 two-card resident driver.  Separate from the
+# shared Makefile (G1-G4) and from Makefile.g5 (single-card baseline, kept for
+# regression) on purpose.
+#
+#   make -f Makefile.g6 -j4        -> bin/ornith-gpu2
+#   make -f Makefile.g6 clean
+#
+# Compiling needs NO GPU.  Running needs TWO Tesla P100; the binary refuses
+# anything else with exit 3 before it allocates.  Reserve the window first
+# (tools/svc_stop.sh / svc_restore.sh -- never run them from here).
+#
+# Hard constraints baked in:
+#   -arch sm_60 only (never a mixed sm_86 object, so the 3050 can never be used)
+#   no -use_fast_math / no -ftz (the kernels' gates are 1e-6 / 1e-5)
+#   no P2P: nothing here asks for cudaDeviceEnablePeerAccess
+#
+# -g is ON, together with -lineinfo.  A core dump from the gate is only useful if
+# addr2line can name file:line, and the first two G6 crashes both had to be
+# diagnosed by scanning the stack because the binary carried no debug info
+# (-lineinfo alone does not cover the HOST side, and both crashes were host-side).
+# -g does not change codegen on sm_60, so this is free at run time.
+
+.DEFAULT_GOAL := all
+
+NVCC      ?= /usr/local/cuda-12.9/bin/nvcc
+CC        ?= gcc
+ARCH      := sm_60
+
+NVFLAGS   := -O3 -g -lineinfo -arch=$(ARCH) -Xptxas -O3 -I../include -I.
+LDFLAGS   := -O3 -g -lineinfo -arch=$(ARCH) -Xcompiler -fopenmp
+CFLAGS    := -O2 -g -std=c11 -I../include -fopenmp
+LIBS      := -lm -lpthread
+
+# The four frozen sub-layer TUs are linked UNCHANGED (moe.cu is linked because
+# the driver uses orn_moe_route and orn_cuda_guard_p100 from it; orn_moe_forward
+# is linked but never called -- it cannot address a compacted 128-expert card).
+G6CU := model_gpu2.cu main_gpu2.cu \
+        matvec.cu norm.cu rope.cu gating.cu \
+        attn.cu kvcache.cu deltanet.cu moe.cu \
+        moe_fused.cu attn_prof.cu
+
+CUOBJS  := $(addprefix obj-g6/,$(G6CU:.cu=.o))
+COBJS   := obj-g6/gguf.o obj-g6/model.o obj-g6/tokenizer.o obj-g6/forward.o \
+           obj-g6/dequant.o
+
+# G8: the ONLY unit check of the batched MoE kernels (moe_fused.cu).  It compares
+# them against moe.cu's orn_moe_forward on real weights, layer by layer, so a
+# wrong decode in the fused path fails here instead of costing a window.
+# Needs ONE P100; builds without a GPU.
+#   make -f Makefile.g6 g8test        -> bin/g8-selftest
+G8SCU  := g8_selftest.cu moe.cu moe_fused.cu matvec.cu gating.cu norm.cu rope.cu
+G8SOBJ := $(addprefix obj-g6/,$(G8SCU:.cu=.o))
+
+.PHONY: all clean g8test
+g8test: bin/g8-selftest
+
+# G14: "variant vs original" for the small-row GEMV shape change (router F32
+# 256x2048 split-K, shared-expert Q4_K 256x2048 at R=1, and nslab>1 for both).
+# Real weights, one process, plus a back-to-back timing of the two shapes.
+#   make -f Makefile.g6 g14test       -> bin/g14-selftest
+# Needs ONE P100 to run; builds without a GPU.
+G14SCU  := g14_selftest.cu matvec.cu moe.cu gating.cu norm.cu rope.cu
+G14SOBJ := $(addprefix obj-g6/,$(G14SCU:.cu=.o))
+.PHONY: g14test
+g14test: bin/g14-selftest
+
+bin/g14-selftest: $(G14SOBJ) obj-g6/gguf.o
+	@mkdir -p bin
+	$(NVCC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+bin/g8-selftest: $(G8SOBJ) obj-g6/gguf.o
+	@mkdir -p bin
+	$(NVCC) $(LDFLAGS) -o $@ $^ $(LIBS)
+.PHONY: all clean
+
+# G15: "variant vs original" for the delta-net state kernel (bitwise memcmp over
+# the carried state and the output, three consecutive steps, then a timing of
+# all three modes).  Real geometry, synthetic data, ONE P100 to run.
+#   make -f Makefile.g6 g15test       -> bin/g15-selftest
+G15SCU  := g15_selftest.cu deltanet.cu attn_prof.cu norm.cu matvec.cu gating.cu
+G15SOBJ := $(addprefix obj-g6/,$(G15SCU:.cu=.o))
+.PHONY: g15test
+g15test: bin/g15-selftest
+
+bin/g15-selftest: $(G15SOBJ)
+	@mkdir -p bin
+	$(NVCC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+# G14 needs to be in `all`: the window run does `make -f Makefile.g6 all` and
+# then calls bin/g14-selftest -- if the target is only reachable through
+# `g14test`, the binary silently is not there.  (Same trap as g8test.)
+# G15's g15-selftest is in `all` for the same reason.
+all: bin/ornith-gpu2 bin/g8-selftest bin/g14-selftest bin/g15-selftest
+
+bin/ornith-gpu2: $(CUOBJS) $(COBJS)
+	@mkdir -p bin
+	$(NVCC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+obj-g6/%.o: %.cu common.cuh attn.cuh deltanet.cuh model_gpu2.cuh moe_fused.cuh \
+            attn_prof.cuh g21_rsel.cuh
+	@mkdir -p obj-g6
+	$(NVCC) $(NVFLAGS) -c -o $@ $<
+
+obj-g6/%.o: ../src/%.c ../include/ornith.h
+	@mkdir -p obj-g6
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+obj-g6/dequant.o: ../src/dequant.c ../include/ornith.h
+	@mkdir -p obj-g6
+	$(CC) $(CFLAGS) -ffp-contract=off -c -o $@ $<
+
+clean:
+	rm -rf obj-g6 bin/ornith-gpu2
+
+# ============================================================== G20 ========
+# Geometry / occupancy scan bench.  Sweeps rows-per-warp (R) x warps-per-block
+# x __launch_bounds__ min-blocks-per-SM for the K-quant GEMV kernels at the
+# shapes this engine actually calls, memcmp's every variant against the
+# PRODUCTION kernel (matvec.cu, linked here unchanged, no edit) and prints a
+# GB/s table plus the derived occupancy / LD-ST / little's-law columns.
+#
+# Deliberately NOT part of `all`: a window runs `make -f Makefile.g6 all` and a
+# new bench TU must never be able to break that build for everyone else.
+#   make -f Makefile.g6 g20test       -> bin/g20-scan
+# Needs ONE P100 to run; builds without a GPU.
+G20SCU  := g20_geom_scan.cu matvec.cu
+G20SOBJ := $(addprefix obj-g6/,$(G20SCU:.cu=.o))
+.PHONY: g20test
+g20test: bin/g20-scan
+
+bin/g20-scan: $(G20SOBJ)
+	@mkdir -p bin
+	$(NVCC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+
+
