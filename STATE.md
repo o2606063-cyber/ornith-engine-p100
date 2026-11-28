@@ -4460,3 +4460,174 @@ run_selftest.sh 不支持分段(grep 确认:只接受 gguf 路径,无 section �
 ⇒ 要单跑需查 gpu-selftest.cu 有没有过滤开关
 ⇒ 不影响本次交付结论,留给下次有窗口时处理
 ```
+
+## 114. 🔄 G135：只读检查推翻了 HANDOFF 的假设 —— tie-break 的真因在 router 的【输入】
+
+### 114.1 事实（grep g127tree/model_gpu2.cu）
+```
+g75_dense_batch: 行 6735..7057
+  内部【完全没有】 route / topk / expert 相关调用
+  它的调用清单:g71_gemm×8, orn_rmsnorm×3, orn_attn_ws_swap_rows×3,
+               orn_dn_core_post×2, orn_dn_chunk_bank_ok×2, orn_dn_conv_tiled,
+               orn_dn_core, g6_reduce_rows, g6_reduce, g6_postnorm_both, orn_add …
+
+router 是独立函数 g71_route_pos(model_gpu2.cu:6103)
+  调用点在层主循环 7208 行 —— 【PROJ=0 和 PROJ=1 下都是逐 position】
+⇒ 【router 从来没有被批量化过】
+```
+
+### 114.2 所以我 HANDOFF 里那句判断是错的
+```
+HANDOFF 写:"读 g75_dense_batch，确认它是否把 router 也一起批量化了。若是，把它拆出来"
+⇒ 前提不成立:router 不在 g75_dense_batch 里,也从未被批量
+⇒ "把 router 拆出来走原路径"这个方案不需要做 —— 它本来就是逐 position
+```
+
+### 114.3 那 tie-break 从哪来（新推断,可检验）
+```
+g71_route_pos 的输入是 lp[c](post_attention_norm 的输出)
+PROJ=0:lp 由逐 position 的 GEMV 算出
+PROJ=1:lp 由批量 GEMM 算出          ← 算术不同,差 ~1e-7
+⇒ router logits 差 ~1e-6
+⇒ top-8 在第 8 名附近翻转(3168/163840 = 1.93% 的位置)
+⇒ 专家选择不同 ⇒ 16-20K 段 ppl +1.29%
+⇒ 【真因是 router 的【输入】有微小差异,不是 router 本身被改了】
+```
+
+### 114.4 由此产生一个【新修法】(之前没试过)
+```
+已否决:量化 router logits 到栅格 —— 证明 A/B 两条要求差两个数量级,无交集
+未试:  【量化 router 的输入 pn 到粗栅格】,再算 logits
+  差别:把量化放在【源头】,微小差异在进入 router 前就被抹平
+       ⇒ PROJ0 与 PROJ1 会看到【完全相同】的 router 输入
+       ⇒ 两条路径的 top-k 必然一致(不是"更可能一致")
+  代价:pn 有 2048 维,量到 fp16 精度即可抹平 1e-7 的差异
+       (fp16 的 ULP 在 |x|~1 时是 4.9e-4,远大于 1e-7)
+  风险:会改变 router 的输入 ⇒ 即使 PROJ=0 也会变 ⇒ 必须用自然文本 ppl 验收,
+       而不是"与旧基线逐位相同"
+  关键问题:量到 fp16 会不会本身造成质量损失?概率很低(router 只决定专家选择,
+       且 Softmax top-8 对输入小扰动不敏感),但必须实测
+```
+
+### 114.5 下一步（比 HANDOFF 原计划更准）
+```
+① 先确认 g71_route_pos 的输入确实是 lp[c](读 6103..6180)
+② 在 g71_route_pos 入口把输入按 fp16 舍入一次(两路径共用同一段代码)
+   ⇒ PROJ=0 与 PROJ=1 的 top-k 应变成完全一致
+③ 用自然文本验 ppl(逐 4K 块,门 ≤0.5%),并检查 PROJ=0 的 ppl 变化
+④ 若 ppl 稳住 ⇒ PROJ=1 可翻默认 ⇒ 预填充 +40%(116.6 → 163.6 量级)
+```
+**这一条如果成立,价值远大于我这一整个 session 拿到的 +5.1%。**
+
+## 115. ✅ 机制链确认 + 两种舍入方案的定量比较
+
+### 115.1 确认（读 g127tree/model_gpu2.cu:6103-6126）
+```c
+static int g71_route_pos(orn_gpu2_model *g, int il, int i, g71_buf *b)
+{
+    ...
+    orn_moe_route_fused(cc->pn, (const float *)G6_SL(g, c, il, T_GINP),
+                        g->hp.n_expert, ne, k, cc->mlogits, idx, gw)
+    ...
+}
+```
+**⇒ router 的输入就是 `cc->pn`（post_attention_norm 输出）。§114.3 的机制链确认:**
+```
+PROJ0 vs PROJ1 的投影算术不同(逐 position GEMV vs 批量 GEMM)
+⇒ 残差 1 不同 ~1e-7
+⇒ postnorm 输出 pn 不同 ~1e-7
+⇒ router logits 不同 ~1e-6
+⇒ top-8 第 8 名翻转(1.93% 的位置)
+⇒ 专家选择不同 ⇒ 16-20K 段 ppl +1.29%
+```
+
+### 115.2 修法:在 router 入口把 pn 舍入一次(两路径共用同一段代码)
+```
+在 g71_route_pos 里,调 orn_moe_route_fused 之前,把 cc->pn 舍入到某个栅格
+⇒ 两条路径的 pn 在进入 router 前被拉到同一栅格 ⇒ top-k 大概率一致
+```
+
+### 115.3 两种栅格的选择(定量)
+```
+当前 pn 差异 ~1e-7;需要让"跨边界"的概率足够低
+  fp16  (|x|~1 时 ULP 4.9e-4):跨边界概率 ≈ 1e-7/4.9e-4 = 2.0e-4/元素
+        × 2048 元素/行 ≈ 0.41 个边界元素/行 ⇒ 仍可能偶发翻转
+  定点 步长 1e-3                :跨边界概率 ≈ 1e-7/1e-3 = 1e-4/元素
+        × 2048 ≈ 0.20 个/行 ⇒ 更少,但仍非零
+  bf16 (|x|~1 时 ULP 7.8e-3)   :概率 ≈ 1.3e-5/元素 × 2048 ≈ 0.026 个/行
+        ⇒ 【最小,但引入的输入误差最大(7.8e-3),有质量风险】
+⇒ 结论:舍入能大幅降低翻转率,但不能证明为零
+⇒ 因此它【必须用自然文本 ppl 验收】,不能靠"必然一致"的论证
+```
+
+### 115.4 为什么不能做得更强(把 pn 弄成完全相同)
+```
+要让 pn 完全相同,必须让"残差 1"完全相同
+残差 1 = x + attn 输出,而 attn 输出由大 GEMM 决定
+⇒ 除非把投影也逐 position 算一遍,否则拿不到相同的 pn
+⇒ 那等于放弃批量的收益
+⇒ 所以"舍入"是唯一实用的方向
+```
+
+### 115.5 价值与风险
+```
+价值:若 ppl 门能过 ⇒ PROJ=1 翻默认 ⇒ 预填充 116.6 → 163.6 量级(+40%)
+      【远大于本 session 已拿到的 +5.1%】
+风险:舍入会改变 PROJ=0 的 router 输入 ⇒ 【即使 PROJ=0 的 ppl 也会变】
+      ⇒ 必须同时验 PROJ=0 与 PROJ=1 的逐 4K 块 ppl,门 ≤0.5%
+      ⇒ 且要验 needle 之类的长上下文质量项(本项目的 512K 质量门)
+前提:需要自然文本 prompt(/home/yu/g78/nat32k.txt)与逐 4K 块 ppl 工具
+```
+
+### 115.6 具体第一步(最小实验,1 次编译)
+```
+在 g71_route_pos 入口加:
+  if (g115_qn()) { for (j=0;j<ne;j++) cc->pn[j] = __half2float(__float2half(cc->pn[j])); }
+  (或定点: roundf(x*1024)/1024,更便宜且无 fp16 的次正规问题)
+然后:
+  A) PROJ=0 + 舍入  ⇒ 与 PROJ=0 不舍入比 ppl
+  B) PROJ=1 + 舍入  ⇒ 与 A 比 ppl 与 top-k
+  C) 若 A≈B 且 ppl 稳 ⇒ 翻默认
+```
+
+## 116. 🔧 ppl/质量工具链的位置（§115.6 实验的前置，已找到）
+
+### 116.1 二进制本身不算 ppl
+```
+grep usage:没有 --ppl / --perplex 选项
+已有日志:没有 ppl 行
+⇒ STATE 里那些 ppl 数字(如"16-20K +1.29%")都是【外部脚本】算的
+```
+
+### 116.2 工具在哪（debian 上）
+```
+/home/yu/g74/accnat.py     ← 自然文本验收(最可能就是算逐 4K 块 ppl 的)
+/home/yu/g74/accept.py     ← 验收主脚本
+/home/yu/g74/flip.py       ← top-k 翻转统计(正好对应 tie-break 问题)
+/home/yu/g70tree/harness.py, g71tree/…, g72tree/…, g73tree/…
+                           ← 每棵树各带一份 harness,含 ppl 逻辑
+/home/yu/g78/nat32k.txt    ← 自然文本 prompt
+/home/yu/g58/ids512.txt    ← ids 基线
+```
+**⇒ 下一轮 §115.6 的实验流程应该是:**
+```
+1) 打好"router 输入舍入"补丁,编译
+2) 用 accnat.py(或 harness.py)跑 PROJ=0 有/无舍入 的逐 4K 块 ppl
+3) 再跑 PROJ=1 有舍入 的同一组
+4) 三者对比:门是每条 ≤0.5%,且 PROJ=1 与 PROJ=0 的 top-k 差异应大幅下降
+   (flip.py 可能正好能统计这个)
+```
+
+### 116.3 这一步为什么本轮没做
+```
+我剩余上下文不足以完成"读 accnat.py 的用法 → 打补丁 → 编译 → 跑三组 → 判读"
+这一整条链,而 ppl 工具的调用方式我还没确认过(不能靠猜)
+⇒ 宁可把它写成明确的下一步,也不要凭猜跑出不可信的质量数字
+```
+
+### 116.4 当前交付状态(不变)
+```
+预填充 122.57 tok/s(+5.1%),五项判据全实测通过
+下一次有量级的收益在 PROJ=1(+40%),它的机制已完全查清(§114/§115),
+只差一个"router 输入舍入 + ppl 验收"的实验
+```
