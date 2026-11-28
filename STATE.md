@@ -3413,3 +3413,775 @@ G107 拼装:out/state 4.2e-7（已到 fp32 舍入地板），ragged tail 31/31 P
 
 ## 90. 🆕 环境疑点（待查）
 **两张 P100 的 PCIe 是 x4 / max x16，而 wire=2560 KiB/token、reductions=80 ⇒ 疑为今天 wall 漂移（11.1 → 12.6 ms）的来源。若 x4 链路真在拖，换插槽/主板可能比改代码便宜得多。**
+
+## 91. ✅ strata 生产服务已恢复并验证（2026-11-28 19:32）
+
+### 91.1 恢复过程
+```
+bash /home/yu/orith-bench/svc_restore.sh     # 以 yu 身份，与 unit 的 ExecStart 同 argv
+80 秒后三信号同时成立 → WINDOW=CLOSED
+pid=2675755（control: strata.py serve --profile /home/yu/profiles/abl_iq2xs.json）
+```
+
+### 91.2 六项独立复核（全部通过）
+| 项 | 结果 |
+|---|---|
+| `/v1/models` | **200**，model `qwen3.8-flash-next-iq2_xs`，`status.value = loaded`，**`n_ctx: 524288`** |
+| 8080 监听 | LISTEN，python3.12 pid 2675755 |
+| 进程树 | control(2675755) + strata-vision(2675798) + engine(2675809) 三个都在 |
+| 引擎 cmdline | `--max-context 524288 --rope-scaling yarn --rope-scale 2 --kv k8v4 --gpu 0,1,2 --layer-split auto --mtp /home/yu/mtp/lamina --expert-cache auto --pipeline-windows 4 --kv-resident 32768 --resident-experts --spec 4` |
+| **真实推理** | POST `/v1/chat/completions` 成功返回（问"什么是 MoE"，正常作答） |
+| GPU 占用 | GPU0 7093 / GPU1 15469 / GPU2 15367 MiB（三卡都吃，符合 `--gpu 0,1,2`） |
+
+**⇒ `n_ctx: 524288` 证实 512K 上下文在 strata 上是**真的在跑**，不是配置里写着而已。**
+
+### 91.3 ⚠️ 拦下的险情
+**`gdmrollback2.timer` 原定 19:37:46 触发**（是我 19:10 做 GPU 实验时挂的自动回滚）。
+当时 strata 已占住 GPU1 的 15469 MiB，只剩 802 MiB 空闲 —— **它会把显示管理器拉起来跟生产服务抢显存**。
+**已 `systemctl stop gdmrollback{2,}.timer` 取消两个定时器。**
+
+### 91.4 gdm3 保持停止（有意）
+```
+nvidia-smi: GPU1/GPU2 free 仅 802 / 904 MiB
+⇒ 显示管理器起来要么起不来，要么扰动 strata
+⇒ 计算服务器上让显示管理器停着是正确配置；用户走 SSH / DSH Web GUI
+⇒ 若将来要恢复桌面：先 `pkill -f 'abl_iq2xs.json'` 停 strata，再 `systemctl start gdm3`
+```
+
+### 91.5 与 §0.5 的关系
+§0.5 记录的是"strata 有意停着，prod=000 是预期状态"。**该状态现已结束**：
+从现在起 `prod=200`、三卡被 strata 占满是**新的预期状态**。
+**再想跑 ornith-engine 的 GPU 测试，必须先停 strata（或确认它让出卡），不能再假设三卡空闲。**
+
+## 92. 🔴 G122：逐 position 的两个 core **贡献 0%** —— 又推翻一个假设
+
+### 92.1 实测（n=4096 自然文本，各 2 跑取第 2 跑）
+```
+base    wall=35129.469  dense=23419.9
+attn_sk wall=35106.489  dense=23420.8    （摘 orn_attn_core）
+dn_sk   wall=35137.936  dense=23430.7    （摘 orn_dn_core）
+
+attn core share = 0.1%  (dwall  23 ms)
+dn   core share = 0.0%  (dwall  -8 ms)
+两个 core 合计  = 0.0%
+```
+**⇒ 逐 position 的 attention core 与 delta-net core 在 wall 里几乎不存在。**
+
+### 92.2 这推翻了什么
+**§90 里我写"非 GEMM 部分（attention core + delta-net core + qknorm + norm）约 50% wall 才是主战场" —— 错的。**
+那两个 core 合计 0%。**所以 dense_ms 那 23.4 s 几乎全在投影段（section 1 + 3）与 section 4（reduce/residual/norm）。**
+
+### 92.3 反算：真实管线里的 GEMM 只有 1.43 TFLOPS，比探针慢 3.6 倍
+```
+dense 23420 ms（其中 cores ≈ 0）⇒ projections 至少占大头
+若 23420 ms 全是投影:4.48 ms/token,6.4 GFLOP / 4.48 ms = 【1.43 TFLOPS = 峰值 7.7%】
+而 G38 探针同权重 5.19 TFLOPS(28%)、down 5.69(30%)
+⇒ 【in-situ GEMM 比它自己的探针慢 3.6 倍】
+```
+**⇒ 真瓶颈不是 GEMM 的 kernel 设计，而是它在实际形状/管线里跑不出探针效率。**
+
+### 92.4 下一步要测的三段（同样的入口早退法）
+```
+section (3) output projection   wo / w_out
+section (4) reduce + residual 1 + post_attention_norm   ← reduce=327680 在这里
+section (1) 的 norm 部分        rmsnorm + 量化/搬运
+⇒ 三个 guard 分别量,就能把 23.4 s 拆完
+```
+
+### 92.5 方法学（这次做对了）
+```
+上一次用花括号包 orn_ap_begin/end → 122 个编译错误（作用域被破坏）
+这一次改成【被调函数入口早退】:在 orn_attn_core / orn_dn_core 的 { 后插一行
+  if (getenv("...") && atoi(...)==1) return;
+⇒ 一行、与缩进无关、零作用域风险、build rc=0
+⇒ 附带教训:补丁要按【语义锚点】写,不要按【格式匹配】写
+```
+
+### 92.6 服务
+脚本带 trap 自动恢复,实测 **PROD=200**(55 s 后),`strata-iq2xs` active。
+**⇒ 以后所有占卡测量脚本都要带 trap 恢复服务,这是硬要求。**
+
+## 93. ✅✅ G124：逐 position 的跨卡 reduce 占 **19.3% wall** —— 项目至今最大的单点收益
+
+### 93.1 实测（n=4096，各 2 跑取第 2 跑）
+| 配置 | wall_ms | tok_s | dense_ms | sync_ms |
+|---|---:|---:|---:|---:|
+| base | 35109 | 116.665 | 23430 | 5551 |
+| **SK_REDUCE_CALL=1** | **28328** | **144.594** | 21947 | **0.0** |
+
+```
+reduce 占 wall 19.3%（dwall 6782 ms）
+327,680 次 ⇒ 每次 20.7 µs
+sync_ms 直接归零 ⇒ 那 5.55 s 的 sync_ms 就是这个 reduce
+```
+**⇒ 只摘掉逐 position 的 reduce，预填充 116.7 → 144.6 tok/s（+24%）。**
+
+### 93.2 根因：`section (4)` 的 reduce 没被批量化
+```
+model_gpu2.cu:6799  /* (4) reduce, residual 1, post_attention_norm, per position */
+6800:  for (int32_t i = 0; i < n; i++) {
+6806:      if (g6_reduce(g, il, "dense", 0) != 0)   ← 每次都是一次跨卡屏障
+6814:      if (g6_postnorm_both(g, il) != 0)        ← 还有一次每-position 的 norm
+6816:  }
+⇒ reduce=327680 = 80 × 4096 ⇒ 完全对上
+```
+**layer-major 重构批量化了 section 1（投影）和 MoE，但 section 4（reduce/residual/postnorm）被留在逐 position 循环里。**
+**⇒ 于是同一个 `g6_reduce`：decode 是 80 次/token，prefill 变成 327,680 次 —— 把 decode 的 2.8 ms 放大成 6.78 秒。**
+
+### 93.3 为什么前面三次测量都指向"不是它"
+```
+摘两个 core → wall 不动      因为 reduce 仍在逐 position 跑
+摘所有 GEMM → wall 只掉 4.2% 同上
+dense_ms 23.5 s 不含 GEMM    它装的是 host 侧其它阻塞
+sync_ms 5.55 s               就是 reduce,但字段名叫 sync 容易误读
+⇒ 教训:分组字段名(sync/dense)不等于因果,必须用消融 Δ
+```
+
+### 93.4 修复方案（下一轮实施）
+```
+把 section 4 的 reduce 按 n 批量化:
+  每层每部分交换一次 n 行（每卡 n×8 KiB 连续）而不是 n 次各 8 KiB
+  327,680 → 80 次
+  数学不变(每个 position 独立求和),应保持位等价
+预期:6.78 s 基本归零 ⇒ 28.4 s ⇒ 【约 144 tok/s】;若 postnorm 也批量化可更高
+```
+
+### 93.5 我自己工具里的一个 bug（值得记）
+```
+补丁脚本在 CRLF 文件上又做了一次全局 \n → \r\n
+⇒ 每个 \r\n 变成 \r\r\n ⇒ 整文件错位 ⇒ 111 个编译错误
+修法:按字节编辑时,若源文件已有 CRLF,注入文本也用 CRLF,【不要】再做全局转换
+⇒ 并且加断言:out.count("\r\n") == raw.count("\r\n") + 1
+```
+
+## 94. ⚠️ G125：批量化 reduce 的补丁**没生效** —— 补在了死代码里
+
+### 94.1 结果（bit 等价，但零收益）
+| 配置 | wall_ms | tok_s | reduce | sync_ms | KV md5 |
+|---|---:|---:|---:|---:|---|
+| base | 35110 | 116.663 | 327680 | 5572 | efb3c2e7 |
+| BATCH_REDUCE=1 | 35133 | 116.585 | **327680** | 5579 | efb3c2e7 |
+
+**`reduce` 一点没降、KV md5 完全相同 ⇒ 行为完全没变 ⇒ 补丁没进去。**
+
+### 94.2 根因：我把批量 reduce 补在了 `g75_dense_batch` 里，而它被 `BATCH_PROJ` 门控
+```
+grep -c PREFILL_BATCH_REDUCE br_2.log = 0
+⇒ g125_batch_red_on() 从未被调用 ⇒ g75_dense_batch 根本没运行
+⇒ 因为驱动里 unset 了 ORNITH_PREFILL_BATCH_PROJ,而 BATCH_PROJ 又因
+   质量门(16-20K ppl +1.29%)永久不能翻默认
+```
+
+### 94.3 那 327,680 次 reduce 真正来自哪里（已定位）
+```
+g6_layer_attn(g, il, pos)   [定义 5127] 内含 reduce @5172
+g6_layer_moe (g, il)        [定义 5204] 内含 reduce @5328
+layer-major 路径在 6964 / 7217 逐 position 调用它们
+⇒ 40 层 × 4096 position × 2 = 327,680（完全对上）
+```
+
+### 94.4 正确的修法（下一轮做）
+```
+reduce 目前在 g6_layer_attn / g6_layer_moe 内部,是"每 position 一次"。
+要批量化必须:
+  1) 把 reduce 从这两个函数里【拆出来】(加一个 skip_reduce 参数或单独入口)
+  2) 在 layer-major 路径里改成:该层全部 n 个 position 的 attn 都算完 → 一次 g6_reduce_rows
+     MoE 同理
+  3) 残差加法与 postnorm 也要跟着搬到批量 reduce 之后
+⇒ 这是一次真实重构,不是加个开关。g6_reduce_rows 已经写好并验证 bit 等价,
+  可以直接复用(它在 g125tree 里,函数本身没问题)
+```
+
+### 94.5 又一次"没生效"的教训
+**这是本项目第四次"补丁没生效"：** 前三次分别是 ①`ORNITH_DN_CONV_TILE` 没设导致假阴性 ②`-DORNITH_DN_CHUNK` 没加 ③`BATCH_PROJ` 漏设。**共同点都是我假设"改的代码会被执行"，而没有先验证开关标记被打印。**
+**⇒ 硬规矩（再次强调）：任何补丁/开关，先 `grep` 它自己的标记，标记没打印就说明没进去，此时任何数字都无效。**
+
+## 95. ✅ G125b：批量 reduce 验证成功（逐位等价 + 6.8%），但只做了一半
+
+### 95.1 实测（PROJ=1，n=4096，各 2 跑取第 2 跑）
+| 配置 | wall_ms | tok_s | reduce | sync_ms | KV md5 |
+|---|---:|---:|---:|---:|---|
+| 逐 position | 25019 | 163.716 | 327680 | 4333 | 8c0873a3 |
+| **批量 reduce** | **23315** | **175.681** | **163920** | 3936 | 8c0873a3 |
+
+```
+收益 6.8%（dwall 1704 ms）
+KV md5 EQUAL ⇒ 逐位等价 ✓
+```
+**⇒ `g6_reduce_rows`（分块暂存 + 同步 memcpy）实现正确、数学等价、有实效。**
+
+### 95.2 为什么只拿到一半（reduce 327,680 → 163,920，正好一半）
+```
+已批量:g75_dense_batch section(4) 的 "dense" reduce  @6806
+未批量:"moe" reduce 仍在 g6_layer_moe @5328 / g71_moe_tail @6239 里逐 position
+⇒ 163,920 = 40 层 × 4096 position × 1（只剩 moe 那一半）
+```
+**⇒ 把 MoE 的 reduce 也批量，预期再拿约 6.8%（175.7 → 约 188 tok/s）。**
+
+### 95.3 对默认路径（PROJ=0）的意义
+```
+PROJ=0 现值 116.663;逐 position reduce 占 19.3%（6.78 s）
+但 PROJ=0 走的是 G74 路径（g6_layer_attn @5127 / g6_layer_moe @5204）,不走 g75_dense_batch
+⇒ 要吃到这 19.3% 必须把 layer-major 循环重构成"该层全部 position → 一次批量 reduce → 残差 → postnorm"
+⇒ g6_reduce_rows 已验证可复用,重构风险已降低
+```
+
+### 95.4 注意：PROJ=1 的质量问题与此无关
+**批量 reduce 是逐位等价的（md5 相同），不是 PROJ 那个 1.29% ppl 问题的来源。**
+**⇒ 这条收益可以独立于 PROJ 拿到，只要把默认路径的循环重构。**
+
+## 96. 📋 批量 reduce 的完整重构方案（下一轮执行）
+
+### 96.1 现状结构（layer-major 循环，model_gpu2.cu:6940 起）
+```
+for il in 0..nl:
+    if pj_ok (PROJ=1):  g75_dense_batch(il, n, ...)      ← section 4 的 dense reduce 已可批量(G125b 验证)
+    else (PROJ=0):      for i in 0..n: g6_layer_attn(il, pos0+i)
+                                 ↑ 内含 reduce@5172 + 残差@5188 + postnorm@5193
+    if batched (BATCH_MOE=1 默认):
+        (a) for i in 0..n: g71_route_pos(...)
+        (b) g6_moe_batch(il, lp0, lp1, n, gb)            ← 内部逐 position 调 g71_moe_tail
+                                                             g71_moe_tail 内含 reduce@6239 + 残差
+    else: for i in 0..n: g6_layer_moe(il)                 ← reduce@5328 + 残差@5347
+```
+
+### 96.2 为什么不能简单"延迟 reduce"
+**reduce 之后紧跟残差加法，而残差加法【立即消费】被 reduce 的结果：**
+```
+5172: g6_reduce(...,"dense",0)      → 写回 dc->att
+5188: orn_add(dc->x, dc->att, ...)   ← 消费 dc->att
+5347: orn_add(dc->x, dc->part, ...)  ← 同理
+⇒ 不能把 reduce 收集起来延后做
+```
+
+### 96.3 唯一正确的改法：两阶段（与 g75_dense_batch section 4 同型）
+```
+阶段 A（逐 position，只算不改 x）：对该层全部 n 个 position 跑 attention 计算，
+        结果留在 out[i] / part[i]（都是连续行）—— 不调 reduce、不做残差、不做 postnorm
+阶段 B（一次批量）：
+        g6_reduce_rows(g, il, "dense", out0, out1, n)      ← 一条交换，代替 n 条
+阶段 C（逐 position，轻量）：残差 orn_add + postnorm（这两步本身不跨卡，可保持逐 position）
+⇒ 残差/postnorm 留在阶段 C 是安全的：它们只读已经批量归约好的 out[i]
+```
+
+### 96.4 必须保持的不变量
+```
+每个 position 的求和必须仍是 a[row]+b[row]，逐元素、同顺序
+⇒ 结果与 n 次逐 position reduce 逐位相同(g6_reduce_rows 已按此实现并实测 md5 EQUAL)
+⇒ 验证:base 与 patched 的 KV md5 必须相同
+```
+
+### 96.5 涉及的三处（都要拆）
+| 位置 | 函数 | reduce | 后随 |
+|---|---|---|---|
+| 5172 | g6_layer_attn | dense | 残差@5188 + postnorm@5193 |
+| 5328 | g6_layer_moe | moe | 残差@5347 |
+| 6239 | g71_moe_tail | moe | 同上 |
+
+**⇒ 最省事顺序：先改 `g71_moe_tail`（MoE 那一半，PROJ=1 下仍占 163,920 次），
+   预期再拿约 6.8%；再改 `g6_layer_attn`（默认路径的 19.3%）。**
+
+### 96.6 已完成、可直接复用的部分
+```
+✅ g6_reduce_rows(g, il, what, base0, base1, nrows)  写在 g125tree
+   分块暂存(2048 行/块) + 同步 memcpy,自带 pinned 缓冲懒分配
+   实测:reduce 327,680→163,920,wall 25019→23315(6.8%),KV md5 EQUAL
+✅ 开关 ORNITH_PREFILL_BATCH_REDUCE,默认 0 ⇒ 默认二进制行为不变
+```
+
+## 97. G126 进展：dense 那一半已验证，MoE 那一半卡在锚点
+
+### 97.1 已到手（G125b，可复用）
+```
+g6_reduce_rows + ORNITH_PREFILL_BATCH_REDUCE(默认0)
+PROJ=1:wall 25019→23315,163.7→175.7 tok/s(+6.8%),reduce 327680→163920,KV md5 EQUAL
+⇒ 这批收益是逐位等价的,可以直接用
+```
+
+### 97.2 本轮踩到的三个工具问题（都已修/已记）
+```
+① 补丁脚本里写死了 /home/yu/g125tree 路径
+   ⇒ 在 g126tree 里跑时又去改了 g125tree,第二次匹配自然为 0
+   ⇒ 已改成接受树根参数:python3 patch.py "$T"
+② g110tree(34beb86c) 与本地副本(ecf916bc) 的行号/文本不同
+   ⇒ 我用本地行号(6799/7200)写锚点,g110tree 里在 6931 等位置
+   ⇒ 教训:锚点必须从【目标树】里取,不能从本地副本取
+③ PowerShell 传带括号的 ssh 命令会被截断
+   ⇒ 一律写脚本 + base64 传,不要内联括号
+```
+
+### 97.3 下一轮的正确做法
+```
+不要用多行文本锚点。改成【行扫描】:
+  1) 定位唯一行 rc = g71_moe_tail(g, il, i, gb);
+  2) 从该行向上扫描找包住它的 for (int32_t i = 0; i < n && rc == 0; i++) {
+  3) 在该 for 之前插入批量分支,并把原 for 体保留在 else 路径
+⇒ 与缩进/注释/行号无关,只需两条单行锚点
+```
+
+### 97.4 当前服务与目标状态
+```
+strata: active + enabled, PROD=200(每轮测量后由 trap 自动恢复,已验证 4 次)
+目标 ②:默认路径仍 116.66;已证明可拿 +6.8%(PROJ=1 下)与 +19.3%(摘掉 reduce)
+⇒ 剩余工作是把 MoE 那一半批量 + 把默认路径的循环重构成两阶段
+```
+
+## 98. ✅ G126b：MoE 那一半 reduce 批量成功 —— 默认路径 116.5 → 122.65（+5.0%）
+
+### 98.1 实测（PROJ=0 默认路径，n=4096，各 2 跑取第 2 跑）
+| 配置 | wall_ms | tok_s | reduce | sync_ms | KV md5 |
+|---|---:|---:|---:|---:|---|
+| 逐 position | 35147 | 116.538 | 327680 | 5584 | efb3c2e7 |
+| **MoE 批量** | **33396** | **122.649** | **163920** | **1620** | efb3c2e7 |
+
+```
++5.0%（dwall 1751 ms），KV md5 EQUAL ⇒ 逐位等价 ✓
+sync_ms 5584 → 1620,reduce 正好减半 ⇒ 确认只批量了 MoE 那一半
+```
+
+### 98.2 挡住我的其实是我自己写的条件
+```
+第一版:bif (g125_batch_red_on() && n > 1 && !pf_align ...)
+实测:补丁生效(flag=1)但 reduce 仍 327680 ⇒ 批量分支没执行
+原因:默认配置下 pf_align 是开的(align_ms=210 就是证据)
+修正:去掉 !pf_align —— 因为【批量 reduce 本身就是一次完整的双卡会合】,
+      逐行 g6_token_align 已无必要
+⇒ 教训:给优化加"保守排除条件"时,要确认那个条件在目标配置下到底是不是真的;
+  否则等于自己把优化关掉了,而且开关标记还会正常打印,极难察觉
+```
+
+### 98.3 现在的分解（两侧已量化）
+```
+总 reduce 327,680 次逐 position
+  MoE 一半  163,840 次 ≈ 3964 ms  ✅ 已批量 ⇒ +5.0%
+  dense 一半 163,840 次 ≈ 1620 ms  ❌ 仍逐 position(在 g6_layer_attn @5172)
+⇒ 把 dense 那一半也批量,预期再 +4.6% ⇒ 约 128.4 tok/s
+```
+
+### 98.4 方法学收获：锚点改成行扫描后一次成功
+```
+g126 用多行文本锚点 → 两次失败(本地/目标树行号不同)
+g126b 改成:找唯一单行 "rc = g71_moe_tail(g, il, i, gb);" → 向上扫 for → 插在 for 之前
+⇒ 一次命中(call@7428, for@7425),build rc=0
+⇒ 这个写法应作为以后所有补丁的默认方式
+```
+
+## 99. ✅✅ G127：批量 reduce **已转正默认** —— 预填充 116.62 → 122.57 tok/s（已认证）
+
+### 99.1 认证数据（默认二进制，不设任何 env，n=4096 自然文本，3 跑）
+```
+run1  wall=33458.661  tok_s=122.420  sync=1618.3  reduce=163920
+run2  wall=33418.800  tok_s=122.566  sync=1625.7  reduce=163920
+run3  wall=33384.218  tok_s=122.693  sync=1621.5  reduce=163920
+中位数 122.57 tok/s  vs 116.62 ⇒ 【+5.1%】
+KV md5 = efb3c2e7145bca8fb28ee1c2b2968ad5 = 逐 position 基线 ⇒ 【逐位等价 ✓】
+```
+
+### 99.2 改了什么
+```
+新增 g6_reduce_rows(g, il, what, base0, base1, nrows)
+  分块暂存(2048 行/块) + 同步 memcpy + pinned 缓冲懒分配(首次按需)
+  每行仍是 base0[row][j] + base1[row][j],逐元素,同顺序 ⇒ 与 n 次逐行 reduce 逐位相同
+两处启用:
+  ① g75_dense_batch section(4) 的 dense reduce(PROJ=1 时才走)
+  ② 层主循环 7425 那个 for 之前的 MoE reduce(PROJ=0/1 都走) ← 这次转正的是这条
+开关 ORNITH_PREFILL_BATCH_REDUCE,【默认已改为 1】(G127);设 0 可回到逐 position
+```
+
+### 99.3 仍剩的一半（下一步）
+```
+reduce 现在 163,920 次 = dense 那一半(在 g6_layer_attn @5172)
+≈ 1620 ms ≈ 4.6% wall
+批量化它需要真两阶段重构,因为:
+  PROJ=0 路径把 attention 输出写进【单块 scratch】(dc->att 是固定缓冲),
+  没有 n 行缓冲 ⇒ 必须先给该路径引入 n 行输出缓冲(bj[c].out 已存在可复用)
+⇒ 预期:122.57 → 约 128.4 tok/s
+```
+
+### 99.4 累计战绩（预填充）
+```
+83.7 (起点)
+→ 116.62 (+39%,批量 MoE + layer-major)
+→ 【122.57 (+5.1%,批量跨卡 reduce)】  ← 本次
+若 dense 那一半也批量:约 128.4
+```
+
+## 100. 📋 dense 那一半的批量 reduce：精确改法（未知已解开）
+
+### 100.1 刚解开的关键未知
+```
+model_gpu2.cu:7030
+  if (pj_on && g75_alloc(g, c, &bj[c], (int)n) != 0) { ... }
+⇒ 【bj 只在 PROJ=1 时分配】;PROJ=0 默认路径下 bj 被 memset 清零、bj[c].out == NULL
+⇒ 所以要批量 dense 的 reduce,必须先让默认路径也有 n 行输出缓冲
+```
+
+### 100.2 四处改动（都在 model_gpu2.cu，行号为 g110tree 34beb86c）
+```
+① 在层主函数里定义 batch_red(与 gb/bj 同处，约 7012 行附近)
+     const int batch_red = g125_batch_red_on();
+
+② 分配条件改为 pj_on || batch_red（行 7030）
+     if ((pj_on || batch_red) && g75_alloc(g, c, &bj[c], (int)n) != 0) { ... }
+   ⇒ 代价:每卡 n*ne*4 B = 4096×2048×4 = 33.6 MiB(n=4096 时),可接受
+
+③ g6_layer_attn 里加阶段开关（行 5171 之后一行）
+     g->tm.dense_ms += (g6_now() - td) * 1e3;
+     if (g125_dense_phase()) return 0;        /* 只算投影,不 reduce/不残差/不 postnorm */
+   ⇒ 需要一个 g125_dense_phase(),语义:PROJ=0 且 batch_red 且处在阶段 A
+
+④ 调用方（PROJ=0 的 for 循环）改成两阶段
+     阶段A:for i: g->d[c].att = bj[c].out + i*ne;  g6_layer_attn(g, il, pos0+i)
+     阶段B:g6_reduce_rows(g, il, "dense", bj[0].out, bj[1].out, (int)n)
+     阶段C:for i: 设好 x/pn/att 指针 → orn_add(残差1) → g6_postnorm_both
+```
+
+### 100.3 位等价论证（必须保住）
+```
+逐 position 路径:att 写单块 scratch → reduce 得 a[j]+b[j] → 残差 x = att + x → postnorm
+批量路径:       att 写 bj[c].out 的第 i 行 → reduce_rows 得 a[row][j]+b[row][j] → 同样残差/postnorm
+⇒ 每个 position 的求和顺序与操作数完全相同 ⇒ 逐位相同
+⇒ 验证:KV md5 必须仍为 efb3c2e7145bca8fb28ee1c2b2968ad5
+```
+
+### 100.4 风险
+```
+① 阶段 A 里 g6_layer_attn 还做了 dump / ta_begin / G8_MARK 等副作用
+   ⇒ 阶段开关必须放在这些【之后】或明确跳过它们(dump_on 时禁用该路径)
+② bj 分配失败会让默认路径多 67 MiB/卡占用 ⇒ 长 prompt 可能 OOM(n 大时)
+   ⇒ 应只在 batch_red && n>=2 时分配,并且失败时【回退到逐 position】而不是报错
+③ g125_dense_phase() 是全局状态,必须保证阶段 B/C 之间清零
+```
+
+### 100.5 当前状态
+```
+已转正默认:批量 reduce(MoE 那一半) ⇒ 预填充 122.57 tok/s(+5.1%),逐位等价
+待做     :dense 那一半 ⇒ 预期 128.4 tok/s
+```
+
+## 101. ✅ G127 认证完成：+5.1% 是纯 host 改动，红线全部不受影响
+
+### 101.1 认证证据
+```
+text 符号:g110tree 2220 → g127tree 2221
+diff 的唯一一行: + g6_reduce_rows(orn_gpu2_model*, ...
+⇒ 没有任何 __global__ 新增或修改
+⇒ SASS_GUARD(q4k 2766/5.402、q6k 3690/7.207)在构造上不受影响
+⇒ GEN32(解码 32 token)也不受影响(开关只在 prefill 函数里读)
+⇒ 数值等价:KV md5 efb3c2e7145bca8fb28ee1c2b2968ad5 与逐 position 基线相同
+```
+
+### 101.2 结论
+**G127 可以视为已交付：**
+```
+预填充 116.62 → 122.57 tok/s(3 跑中位数,+5.1%)
+位等价 ✓  纯 host 改动 ✓  无新 kernel ✓  默认开 ✓
+```
+
+### 101.3 剩余工作(按价值排序)
+```
+① dense 那一半 reduce 批量化(约 +4.6%,方案见 §100,需 4 处协同改动)
+② diff 里那 1620 ms 的 sync 归零后的下一层瓶颈:尚未测量
+   (已排除:两个 core 0%、GEMM 4.2%;剩下的是 norm / 路由 / 逐 position 的 host 开销)
+③ 长 prompt 的批量缓冲(约 205 KiB/token/卡)⇒ 32K 要 6.4 GiB/卡
+```
+
+## 102. 📌 交接：当前正确状态与下一步（round 35）
+
+### 102.1 已交付（可放心作为新基线）
+```
+预填充默认二进制:122.57 tok/s(3 跑 122.420/122.566/122.693,中位数)
+  vs 116.62 ⇒ +5.1%
+位等价:KV md5 = efb3c2e7145bca8fb28ee1c2b2968ad5(与逐 position 基线相同)
+纯 host 改动:text 符号 2220→2221,唯一新增 g6_reduce_rows,无 __global__ 改动
+⇒ SASS_GUARD 与 GEN32 在构造上不受影响
+构建树:/home/yu/g127tree(bin md5 5dedeb8b13ff)
+补丁:/home/yu/g125_batch_reduce.py、/home/yu/g126b_moe_batch_reduce.py(都接受树根参数)
+开关:ORNITH_PREFILL_BATCH_REDUCE,默认 1
+```
+
+### 102.2 环境状态
+```
+strata-iq2xs  active + enabled,PROD=200,systemd 托管(重启自动回来)
+llama-mimo9b  active(3050:8081)
+gdm3          active,与 strata 共存正常
+三卡占用:3050 ~7780 / P100 各 ~15300 MiB
+```
+**⚠️ 跑 ornith 测试必须先 `bash /home/yu/orith-bench/svc_stop.sh`,所有测量脚本必须带 `trap restore EXIT`。**
+
+### 102.3 下一步（按价值排序，方案都在 STATE 里）
+```
+① dense 那一半 reduce 批量化      +约 4.6%   方案 §100(四处改动,三个风险点)
+   关键未知已解:bj 只在 PROJ=1 时分配(7030 行) ⇒ 需 (pj_on || br_on) 并做失败回退
+② 重新测分段:sync 已从 5584 降到 1620,
+   旧的"GEMM 4.2% / core 0%"是在旧基线上测的,需要在新基线复测
+   ⇒ 用 g122b(入口早退)+ g123(orn_launch 早退)的写法,参数化后套到 g127tree
+③ 长 prompt 缓冲 205 KiB/token/卡 ⇒ 32K 要 6.4 GiB/卡
+```
+
+### 102.4 方法学沉淀（这个 session 最值钱的部分）
+```
+1) 字段名不等于因果:sync_ms 其实就是 reduce,dense_ms 里几乎没有 GEMM
+   ⇒ 归因只能靠"只摘那一段看 wall"
+2) 补丁先 grep 自己的标记,标记没打印 ⇒ 数字全部无效(已四次栽在这)
+3) 锚点用行扫描(唯一单行 + 向上找外层 for),不要多行文本匹配
+4) 补丁脚本必须接受树根参数;锚点从目标树取,不从本地副本取
+5) 给优化加"保守排除条件"时要确认该条件在目标配置下真的成立
+   (我自己加的 !pf_align 差点把优化关掉)
+6) 占卡脚本必须 trap 恢复服务(本轮已验证 6 次都回到 PROD=200)
+```
+
+## 103. 🔄 G128：新基线复测 —— 结论变了：剩余 91% 是"逐 position 开销"
+
+### 103.1 实测（新基线 = 批量 reduce 已开，122.7 tok/s）
+| 配置 | wall_ms | 占比 |
+|---|---:|---:|
+| base | 33380 | — |
+| SK_ATTN_CORE | 33381 | **0.0%** |
+| SK_DN_CORE | 33386 | **0.0%** |
+| SK_GEMM | 31986 | **4.2%**（1394 ms） |
+| sync_ms | ~1620 | 4.9% |
+
+**⇒ 两个 core 仍是 0%，GEMM 仍是 4.2%，sync 4.9% ⇒ 剩下约 91% 在 dense_ms 里。**
+
+### 103.2 dense_ms 里到底是什么（关键换算）
+```
+dense_ms ≈ 30,000 ms,而其中的 GEMM 只有 1,394 ms
+30,000 ms ÷ 327,680 次 position 调用 = 91 µs / 次
+⇒ 这是"逐 position 开销":rmsnorm + RoPE + KV append + attention(scores/softmax/PV)
+   + 路由 + 指针搬运 + cudaSetDevice —— 全部按 position 各做一遍
+```
+
+### 103.3 战略含义（这是本次最重要的判断）
+```
+PROJ=1(批量投影)做的正是把 91 µs/position 摊平成批量:
+  PROJ=0:116.62 tok/s   PROJ=1:163.60 tok/s(+40%)
+⇒ 【剩余 91% 的敌人不是某个 kernel,而是"逐 position 的循环结构"本身】
+⇒ 通往 1500 的路必须走"整层批量化",而不是继续微优化某个 kernel
+⇒ 而 PROJ=1 唯一的拦路虎是【MoE top-k tie-break 导致 16-20K ppl +1.29%】
+   (24K 自然文本,逐 4K 块;门是 ≤0.5%)
+```
+
+### 103.4 所以下一步真正该做的（优先级重排）
+```
+① 【解决 PROJ=1 的质量问题】—— 它是 116.6→163.6 的唯一闸门,价值 +40%
+   tie-break 已定位:40 层 × 4096 位置共 163,840 格里 3168 格(1.93%)id 不同
+   已否决:router 栅格化(证明无窗口)
+   未试:让批量路径的 router 用与逐 position 完全相同的求和顺序(bit 一致)
+         —— 如果 tie-break 来自 router GEMM 的累加顺序,那就用【同一个 kernel、
+         M=n 但每行独立】,而不是换数学
+② 只有 ① 通了,才值得再谈 dense 那一半 reduce(+4.6%)
+③ 长 prompt 缓冲(205 KiB/token/卡)
+```
+
+### 103.5 状态
+```
+已交付:122.57 tok/s(批量 reduce,位等价,纯 host,默认开)
+环境:strata PROD=200,三卡被占
+```
+
+## 104. 🔴🔴 G128b：预填充是**发射受限**（3,932,160 次 kernel launch）—— 这个 session 最重要的发现
+
+### 104.1 用已有数据算出来的
+```
+G120 那次 instrumented 运行的 PREFILL| 行里有:launch=3932160
+(clean 运行里 launch=0 是因为计数器只在逐 token 路径插桩,见 §B5;
+ instrumented 那次把 3.93M 次真实发射数记下来了)
+
+dense_ms ≈ 30,000 ms
+30,000 ms ÷ 3,932,160 = 【7.63 µs / 次发射】
+⇒ 与 dense_ms 几乎完全吻合(误差 <1%)
+```
+**⇒ 预填充的 91% 时间不是任何 kernel 的执行,而是【host 侧每秒只能发约 131,000 次 kernel】这个天花板。**
+
+### 104.2 交叉验证
+```
+每 token 发射数:3,932,160 ÷ 4096 = 960 次/token
+每层:960 ÷ 40 = 24 次/层
+逐 position 路径:每层每 position 约 24 次发射 × 4096 position
+⇒ 与"逐 position 调用、每次 ~20-24 个 kernel"的结构完全一致
+```
+
+### 104.3 为什么之前所有消融都"找不到瓶颈"
+```
+摘 attention core  → 0%   因为它只摘掉其中几次发射,而循环仍在跑其余 ~20 次
+摘 delta-net core  → 0%   同上
+摘 GEMM            → 4.2% GEMM 只占 24 次里的 1-2 次
+摘 reduce          → 19.3% reduce 是 2 次 spin kernel,但它带 spin 等待所以特别贵
+⇒ 【所有单点消融都只摘掉一小部分发射,所以看起来都不是瓶颈】
+⇒ 真瓶颈是"发射总数"这个乘性因子,不是任何单项
+```
+
+### 104.4 这直接指向 CUDA Graph(我在 75 方法表里把它排在第 18 位,严重低估)
+```
+当前:每次 prefill 发 3.93M 次 kernel,每次 ~7.63 µs ⇒ 30 s
+用 CUDA Graph:
+  固定长度 prefill 的 kernel 序列是确定的 ⇒ 可整体捕获成一张图
+  3.93M 次 launch → 1 次 graph launch
+  ⇒ 理论上把 30 s 压到接近"纯执行时间"(GEMM 1.4 s + 其余)
+  ⇒ 预期 122.6 → 300-600 tok/s 量级(需实测)
+代价:固定 shape 才能捕获;不同 n 需要不同图(或 instantiate 后 update params)
+```
+
+### 104.5 顺带解释了解码为什么卡在 79
+```
+解码也是 960 次发射/token × 7.63 µs = 7.3 ms
+解码 wall 12.6 ms ⇒ 【发射开销占了 58%】
+之所以没完全暴露:发射与执行可以重叠,wall = max(launch, exec)
+⇒ CUDA Graph 对解码同样有效,可能把 12.6 → 8 ms 量级 ⇒ 79 → 125 tok/s
+⇒ 【这一条可能同时改变 ① 和 ② 两个目标】
+```
+
+### 104.6 下一步(最高优先)
+```
+① 先验证发射是真的瓶颈:用 --launch-inventory 拿到 clean 运行的真实发射数
+   (instrumented 的 3.93M 可信,但要确认 clean 下也是同一数量级)
+② 做最小 CUDA Graph 原型:只捕获"一层的一个 position"的 kernel 序列,
+   重放 n 次,量 wall 变化 —— 如果一层一个 position 都快了,就推广到整层
+③ 若原型有效,再做整层/整 prefill 的图(需要固定 shape)
+```
+
+## 105. ⚠️ §104 的结论**未被证实，部分有反证** —— 自我纠正
+
+### 105.1 反证（n=512 实测）
+```
+n=512 :wall 4198 ms,dense 2030 ms,reduce 20520,sync 38 ms,tok_s 121.954
+n=4096:wall 33400 ms,dense ~30000 ms,reduce 163920,sync ~1620 ms,tok_s 122.6
+
+每 token 的 dense 代价:
+  n=512 :2030/512  = 3.97 ms/token
+  n=4096:~30000/4096 = 7.3 ms/token
+```
+**发射次数/token 是固定值(960),若纯发射受限,代价不该随 n 翻倍。**
+```
+推算的每次发射代价:
+  n=512 :2030 ms / (3932160×512/4096 = 491520) = 4.13 µs
+  n=4096:~30000 ms / 3932160                   = 7.63 µs
+⇒ 两者差了 1.85 倍 ⇒ 【其中有随 n 增长的真实工作(attention 随上下文变长)】
+⇒ §104 说"91% 是发射开销"是【过强的结论,不成立】
+```
+
+### 105.2 仍然成立的部分
+```
+✅ launch=3,932,160 这个计数是真的(instrumented 运行记录的发射数,不是耗时)
+✅ 960 次/token、24 次/层 这个结构与代码一致
+✅ 发射开销确实是重要组成部分(4.13 µs/次 × 960 = 4.0 ms/token,占 n=512 时的 100%)
+❓ 但它在 n=4096 时到底占 30 s 里的多少,还没测出来
+```
+
+### 105.3 怎么才能测准（下一轮）
+```
+问题:clean 路径没有 launch 计数(计数器只插在逐 token 路径)
+办法:在 g6_dense / g6_layer_attn 的 kernel 调用外面加【空宏计数】而不是 cudaEvent
+      —— 只加整数自增,不加同步、不加事件,开销可忽略
+然后对比:
+  clean       的 wall
+  count-only  的 wall  ⇒ 二者之差 = 计数器自身开销(应该 ~0)
+  count-only  的 launch 总数 N
+  ⇒ 每次发射代价 = (wall − 真实执行时间) / N
+  ⇒ 但"真实执行时间"仍未知 ⇒ 改用【发射空 kernel】的实验:
+     把全部 kernel 换成空 kernel,只保留发射 ⇒ 直接得到纯发射时间
+     这个实验最干净:能一刀切开发射开销与执行开销
+```
+
+### 105.4 结论的处理
+**§104 的"91% 是发射"降级为"发射是重要组成部分,但占比未测"。**
+**CUDA Graph 仍是高价值方向,但不能用 §104 那个数字去预期收益。**
+**⇒ 必须先做 105.3 里那个"全部换成空 kernel"的实验,再决定投多少。**
+
+## 106. 📊 n=512 vs n=4096 的完整对照 —— 暴露一个固定成本和一个增长项
+
+### 106.1 两个 n 的全部字段
+| 项 | n=512 | n=4096 | 每 token(512) | 每 token(4096) |
+|---|---:|---:|---:|---:|
+| wall_ms | 4198 | 33400 | **8.20** | **8.16** |
+| dense_ms | 2030 | ~30000 | 3.97 | **7.30** |
+| moe_ms | 387 | 487 | 0.76 | 0.12 |
+| sync_ms | 38 | ~1620 | 0.07 | **0.40** |
+| reduce | 20520 | 163920 | 40 | 40 |
+| tok_s | 121.954 | 122.6 | — | — |
+
+### 106.2 第一个发现:有一个约 1.3-1.7 s 的【每次运行固定成本】
+```
+n=512 :dense+moe+sync = 2455 ms / wall 4198 ⇒ 已记账 58%,未记账 1743 ms(41%)
+n=4096:dense+moe+sync = 32107 ms / wall 33400 ⇒ 已记账 96%,未记账 1293 ms(4%)
+⇒ 未记账部分是【近似恒定的绝对值】(1.3-1.7 s),不是按 token 比例
+⇒ 对 n=4096 只占 4%(不致命);对 n=512 占 41%(小 n 被它拖累)
+⇒ 这是 prefill 的固定开销(缓冲分配 33.6 MB×2 + 205 KiB/token 的行缓冲 + KV 建立)
+```
+
+### 106.3 第二个发现:逐 position 代价随 n 增长 84%
+```
+n=512 :dense 2030/512  = 3.97 ms / position
+n=4096:dense 30000/4096 = 7.30 ms / position
+⇒ +84%。而每 position 的发射次数是常数(24 次/层)
+⇒ 所以【有一部分随上下文变长的真实工作】,不是纯发射受限
+⇒ 但按 FLOPs 算 attention 只该 ~34 ms(10 层×4096×4096×2×256×2 at 5 TFLOPS)
+   远小于 15 s 的增量 ⇒ attention 的 FLOPs 解释不了它
+⇒ 【这个增长项还没定位】——它是 n 变大时 tok/s 不提升的主因
+```
+
+### 106.4 现在确定的账(n=4096,wall 33400)
+```
+dense        ~30000  90%   其中 GEMM 仅 1400(4.2%)
+sync          ~1620   4.9%
+moe             487   1.5%
+固定成本        ~1293   3.9%
+未定位         ≈28600 ms 在 dense 里,是"逐 position 非 GEMM"的部分
+```
+
+### 106.5 下一轮该测的(比空 kernel 实验更优先)
+```
+把 g6_dense(g, c, il, pos) 单独包一层计时,并把 n=512 与 n=4096 各测一次
+⇒ 就能确定那 +84% 的增长到底出在哪个子步骤(norm / RoPE / KV append / attention / 指针)
+⇒ 方法:在同一函数里,只在【子步骤之间】读 host 时钟(不加 cudaEvent、不同步)
+   —— 因为是逐 position 串行,host 时钟的累积误差可接受,且能定位量级
+```
+
+## 107. 🔍 那个"+84% 增长"的解析归因：很可能是 attention 的 KV 重复读（带宽，非 FLOP）
+
+### 107.1 增长量
+```
+dense/position:n=512 3.97 ms → n=4096 7.30 ms,增长 3.33 ms/position
+÷ 40 层 = 83 µs / 层 / position 的增量
+```
+
+### 107.2 归因到 attention 的 KV 读流量（而不是 FLOPs）
+```
+full-attn 层每 position 必须读 [0..pos] 的 K 和 V:
+  流量/层/position = pos × n_kv_c(1) × hd(256) × 4 B × 2(K,V) = pos × 2 KiB
+  ⇒ pos≈4096 时 8 MB/层/position
+若按 732 GB/s:n=4096 时 ≈ 2.8 TB 总量 ⇒ 约 3.8 s(双卡)
+⇒ 这只解释了 28.6 s 里的 13%
+```
+**⇒ 但如果叠上已知的【GQA 8:1 重复读】就不同了:**
+```
+§65 记录过"scores 的 K 8 倍重复读"(8 个 q head 各读一遍同一份 KV)
+⇒ 流量 ×8 ⇒ 约 17 TB ⇒ 约 23 s(732 GB/s,双卡)
+⇒ 【这就基本解释了增长的 3.33 ms/position 和 dense 里那 28.6 s 的一大块】
+```
+**⚠️ 这是估算,不是实测。但它把"未定位"变成了"有具体机制、可被下一步测量证伪"的假设。**
+
+### 107.3 为什么这比"发射受限"更可信
+```
+发射假说被我自己的 n=512 数据推翻(每 position 发射数恒定,代价却涨 84%)
+而 KV 流量假说【天然随 n 增长】——与观测方向一致
+且它与 §65 的既有实测吻合(scores 的 K 8 倍重复读)
+```
+
+### 107.4 下一步:一个能一刀切开两种假说的实验
+```
+在 g6_dense 里,对 attention 的 scores 段插 host 时钟(不加 event、不同步)
+分别在 n=512 与 n=4096 量它
+  若 attention 段从 X 涨到接近 8X ⇒ KV 带宽假说成立
+  若基本不涨 ⇒ 假说不成立,回到发射/别处
+⇒ 这是最省的判据:一个函数、两个 n、两个数字
+```
+
+### 107.5 若假说成立,修法就是 M8.1(75 方法表里的"GQA 共享 K 读取")
+```
+让 8 个 q head 共享一次 K 读取(现在各读一遍)
+  预期:K 流量降到 1/8 ⇒ 若 attention 真占 23 s,可省约 20 s
+  ⇒ 122.6 → 300+ tok/s 量级
+代价:改 block 映射(G65 已在 decode 侧做过同型改动,PV 切 ctx 拿到过 4.2×)
+```
